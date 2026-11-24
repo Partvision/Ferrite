@@ -1,0 +1,202 @@
+//! The Bookmarks page: search, tick several, delete them at once, and undo.
+
+use std::collections::HashSet;
+
+use eframe::egui::{self, Color32, Rect, Role, Sense, Ui, Vec2, WidgetInfo, pos2, vec2};
+
+use crate::{Browser, Icon, allowed, history, icon_button, page_column, palette, saved::{self, Entry}};
+
+pub fn name(entry: &Entry) -> &str {
+    if entry.title.trim().is_empty() { history::host(&entry.url) } else { entry.title.trim() }
+}
+
+fn matches(entry: &Entry, words: &[String]) -> bool {
+    let haystack = format!("{} {}", entry.title, entry.url).to_lowercase();
+    words.iter().all(|word| haystack.contains(word))
+}
+
+/// Removes the bookmarks with these addresses and returns each with its old position, oldest first.
+fn remove(list: &mut Vec<Entry>, urls: &HashSet<String>) -> Vec<(usize, Entry)> {
+    let mut removed = Vec::new();
+    let mut index = 0;
+    list.retain(|entry| {
+        let keep = !urls.contains(&entry.url);
+        if !keep {
+            removed.push((index, entry.clone()));
+        }
+        index += 1;
+        keep
+    });
+    removed
+}
+
+fn restore(list: &mut Vec<Entry>, removed: Vec<(usize, Entry)>) {
+    for (index, entry) in removed {
+        if !list.iter().any(|known| known.url == entry.url) {
+            list.insert(index.min(list.len()), entry);
+        }
+    }
+}
+
+impl Browser {
+    /// Changes the bookmarks file, read fresh so another window's bookmarks are never saved over.
+    fn edit_bookmarks(&mut self, edit: impl FnOnce(&mut Vec<Entry>)) {
+        if self.shot.is_some() {
+            return;
+        }
+        let path = self.data.join("Bookmarks.txt");
+        let Ok(mut list) = saved::read(&path) else { return };
+        edit(&mut list);
+        if saved::write(&path, &list).is_ok() {
+            self.bookmarks = list;
+        }
+    }
+
+    pub(crate) fn delete_bookmarks(&mut self, urls: &HashSet<String>) {
+        let mut removed = Vec::new();
+        self.edit_bookmarks(|list| removed = remove(list, urls));
+        if !removed.is_empty() {
+            self.bookmark_undo = removed;
+        }
+        self.bookmark_selected.retain(|url| !urls.contains(url));
+    }
+
+    fn undo_delete(&mut self) {
+        let removed = std::mem::take(&mut self.bookmark_undo);
+        self.edit_bookmarks(|list| restore(list, removed));
+    }
+
+    pub(crate) fn bookmarks_page(&mut self, ui: &mut Ui) {
+        let p = palette();
+        let mut column = page_column(ui, 760.0);
+        let ui = &mut column;
+        let known: HashSet<&str> = self.bookmarks.iter().map(|b| b.url.as_str()).collect();
+        self.bookmark_selected.retain(|url| known.contains(url.as_str()));
+        let chosen = self.bookmark_selected.len();
+        let (mut done, mut delete_chosen, mut undo) = (false, false, false);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Bookmarks").size(24.0).strong().color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                done = ui.button("Done").clicked();
+                let label = if chosen == 0 { "Delete selected".to_string() } else { format!("Delete {chosen} selected") };
+                delete_chosen = ui.add_enabled(chosen > 0, egui::Button::new(label)).clicked();
+            });
+        });
+        ui.add_space(10.0);
+        ui.add(egui::TextEdit::singleline(&mut self.bookmark_query).hint_text("Search bookmarks").desired_width(f32::INFINITY));
+        let words: Vec<String> = self.bookmark_query.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let shown: Vec<usize> = (0..self.bookmarks.len()).filter(|&i| matches(&self.bookmarks[i], &words)).collect();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut all = !shown.is_empty() && shown.iter().all(|&i| self.bookmark_selected.contains(&self.bookmarks[i].url));
+            if ui.add_enabled(!shown.is_empty(), egui::Checkbox::new(&mut all, "Select all")).changed() {
+                for &index in &shown {
+                    let url = self.bookmarks[index].url.clone();
+                    if all {
+                        self.bookmark_selected.insert(url);
+                    } else {
+                        self.bookmark_selected.remove(&url);
+                    }
+                }
+            }
+            if !self.bookmark_undo.is_empty() {
+                ui.add_space(12.0);
+                let count = self.bookmark_undo.len();
+                ui.label(egui::RichText::new(format!("Deleted {count} bookmark{}.", if count == 1 { "" } else { "s" })).color(p.muted));
+                undo = ui.button("Undo").clicked();
+            }
+        });
+        ui.add_space(6.0);
+        if shown.is_empty() {
+            let text = if self.bookmarks.is_empty() { "Pages you bookmark with the star show up here." } else { "Nothing matches that search." };
+            ui.label(egui::RichText::new(text).color(p.muted));
+        }
+        let (mut open, mut delete_one, mut toggled) = (None, None, None);
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 44.0, shown.len(), |ui, rows| {
+            let width = ui.available_width();
+            for slot in rows {
+                let entry = &self.bookmarks[shown[slot]];
+                let title = name(entry);
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+                response.widget_info(|| WidgetInfo::labeled(Role::Link, true, format!("Open {title}, {}", entry.url)));
+                let mut checked = self.bookmark_selected.contains(&entry.url);
+                if checked {
+                    ui.painter().rect_filled(rect, 6, p.accent.gamma_multiply(0.14));
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, 6, p.hover);
+                }
+                if response.clicked() {
+                    open = Some(entry.url.clone());
+                }
+                let check = ui.put(Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(22.0)), egui::Checkbox::without_text(&mut checked));
+                check.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, format!("Select {title}")));
+                if check.changed() {
+                    toggled = Some((entry.url.clone(), checked));
+                }
+                let (texture, tint) = match self.icon(&entry.url) {
+                    Some(icon) => (icon, Color32::WHITE),
+                    None => (&self.placeholder, p.muted),
+                };
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), Rect::from_center_size(pos2(rect.left() + 48.0, rect.center().y), Vec2::splat(16.0)), uv, tint);
+                let text_rect = Rect::from_min_max(pos2(rect.left() + 64.0, rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
+                let painter = ui.painter().with_clip_rect(text_rect.intersect(ui.clip_rect()));
+                painter.text(text_rect.left_top() + vec2(0.0, 5.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), p.text);
+                painter.text(text_rect.left_bottom() - vec2(0.0, 5.0), egui::Align2::LEFT_BOTTOM, &entry.url, egui::FontId::proportional(11.5), p.muted);
+                let delete = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
+                if icon_button(ui, delete, Icon::CloseWindow, &format!("Delete bookmark {title} {slot}"), true).clicked() {
+                    delete_one = Some(entry.url.clone());
+                }
+            }
+        });
+        if let Some((url, on)) = toggled {
+            if on {
+                self.bookmark_selected.insert(url);
+            } else {
+                self.bookmark_selected.remove(&url);
+            }
+        }
+        if let Some(url) = delete_one {
+            self.delete_bookmarks(&HashSet::from([url]));
+        } else if delete_chosen {
+            let urls = self.bookmark_selected.clone();
+            self.delete_bookmarks(&urls);
+        } else if undo {
+            self.undo_delete();
+        } else if let Some(url) = open.filter(|url| allowed(url)) {
+            self.go_to(url);
+        }
+        if done {
+            self.close_page();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(url: &str) -> Entry {
+        Entry { url: url.into(), title: String::new() }
+    }
+
+    #[test]
+    fn bulk_delete_can_be_undone_in_place() {
+        let original = vec![entry("https://a.example/"), entry("https://b.example/"), entry("https://c.example/"), entry("https://d.example/")];
+        let mut list = original.clone();
+        let removed = remove(&mut list, &HashSet::from(["https://b.example/".to_string(), "https://d.example/".to_string()]));
+        assert_eq!(list, [entry("https://a.example/"), entry("https://c.example/")]);
+        assert_eq!(removed.len(), 2);
+        restore(&mut list, removed);
+        assert_eq!(list, original);
+    }
+
+    #[test]
+    fn untitled_bookmarks_show_their_site_and_search_finds_both() {
+        assert_eq!(name(&entry("https://www.example.com/page")), "example.com");
+        let titled = Entry { url: "https://a.example/".into(), title: "  Recipes ".into() };
+        assert_eq!(name(&titled), "Recipes");
+        assert!(matches(&titled, &["recipes".into(), "a.example".into()]));
+        assert!(!matches(&titled, &["news".into()]));
+    }
+}
