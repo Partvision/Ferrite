@@ -18,8 +18,12 @@ pub fn key(url: &str) -> Option<String> {
     }
     let host = crate::history::host(&lower);
     let host = host.rsplit('@').next()?.split(':').next()?;
-    let plain = !host.is_empty() && !host.starts_with('.') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    plain.then(|| host.to_string())
+    is_key(host).then(|| host.to_string())
+}
+
+/// Plain host names only, so a name can never reach outside the icons folder.
+pub fn is_key(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 /// A plain globe drawn in white, tinted with the theme, for sites whose icon isn't saved yet.

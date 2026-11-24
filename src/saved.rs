@@ -6,18 +6,27 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub url: String,
     pub title: String,
+    /// The bookmark folder it's in; empty for none.
+    pub folder: String,
+}
+
+impl Entry {
+    pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
+        Self { url: url.into(), title: title.into(), folder: String::new() }
+    }
 }
 
 fn parse(text: &str) -> Vec<Entry> {
     text.lines()
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let (url, title) = line.split_once('\t').unwrap_or((line, ""));
-            Entry { url: url.to_string(), title: title.to_string() }
+            let mut fields = line.splitn(3, '\t');
+            let (url, title, folder) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+            Entry { url: url.to_string(), title: title.to_string(), folder: folder.trim().to_string() }
         })
         .collect()
 }
@@ -26,7 +35,10 @@ fn render(entries: &[Entry]) -> String {
     entries
         .iter()
         .filter(|e| !e.url.contains(['\t', '\r', '\n']))
-        .map(|e| format!("{}\t{}\n", e.url, e.title.replace(['\t', '\r', '\n'], " ")))
+        .map(|e| {
+            let folder = clean(e.folder.trim());
+            if folder.is_empty() { format!("{}\t{}\n", e.url, clean(&e.title)) } else { format!("{}\t{}\t{folder}\n", e.url, clean(&e.title)) }
+        })
         .collect()
 }
 
@@ -90,7 +102,7 @@ pub fn read_session(path: &Path) -> Session {
         } else {
             let title = fields.next().unwrap_or("").to_string();
             let group = fields.next().and_then(|v| v.parse().ok());
-            session.tabs.push((Entry { url: url.to_string(), title }, group));
+            session.tabs.push((Entry::new(url, title), group));
         }
     }
     session
@@ -124,7 +136,16 @@ mod tests {
     use super::*;
 
     fn entry(url: &str, title: &str) -> Entry {
-        Entry { url: url.into(), title: title.into() }
+        Entry::new(url, title)
+    }
+
+    #[test]
+    fn bookmark_folders_survive_and_old_files_still_read() {
+        let marks = [Entry { folder: "Work\tstuff".into(), ..entry("https://a.example/", "A") }, entry("https://b.example/", "B")];
+        let read = parse(&render(&marks));
+        assert_eq!(read[0].folder, "Work stuff");
+        assert_eq!(read[1], entry("https://b.example/", "B"));
+        assert_eq!(parse("https://old.example/\tOld\n"), [entry("https://old.example/", "Old")]);
     }
 
     fn folder(name: &str) -> std::path::PathBuf {

@@ -10,42 +10,61 @@
   body {
     margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 24px 24px 12vh; color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
-    background: radial-gradient(900px 480px at 50% 18%, color-mix(in srgb, var(--accent) 20%, transparent) 0%, transparent 70%), var(--bg);
+    background: radial-gradient(900px 480px at 50% 18%, color-mix(in srgb, var(--accent) 18%, transparent) 0%, transparent 70%),
+      radial-gradient(700px 420px at 70% 30%, color-mix(in srgb, var(--accent2) 12%, transparent) 0%, transparent 70%), var(--bg);
   }
-  .mark { width: 60px; height: 60px; border-radius: 16px; transform: rotate(45deg); margin-bottom: 34px;
-    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 82%, white), color-mix(in srgb, var(--accent) 84%, black));
+  body.wallpaper {
+    background: linear-gradient(color-mix(in srgb, var(--bg) 45%, transparent), color-mix(in srgb, var(--bg) 70%, transparent)), url(/wallpaper) center / cover fixed, var(--bg);
+    text-shadow: 0 1px 12px color-mix(in srgb, var(--bg) 70%, transparent);
+  }
+  .mark { width: 60px; height: 60px; border-radius: calc(var(--radius) * 2); transform: rotate(45deg); margin-bottom: 34px;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 86%, white), color-mix(in srgb, var(--accent2) 84%, black));
     box-shadow: 0 14px 44px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .clock { text-align: center; margin: -10px 0 18px; }
+  #time { font-size: 44px; font-weight: 300; letter-spacing: -.02em; line-height: 1.1; }
+  #greeting { color: var(--muted); font-size: 15px; }
   h1 { margin: 0 0 12px; font-size: 34px; font-weight: 600; letter-spacing: -.02em; }
   .news {
     display: inline-flex; align-items: center; gap: 8px; margin: 0 0 24px; padding: 4px 14px; border-radius: 999px;
     border: 1px solid var(--line); background: var(--field); color: var(--text); font-size: 13px; text-decoration: none;
   }
   .news:hover { border-color: var(--accent); }
-  .news:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  .news:focus-visible, .tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent2)); }
   .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   form { width: min(600px, 100%); }
   input {
-    width: 100%; height: 50px; padding: 0 22px; border-radius: 25px; border: 1px solid var(--line); outline: none;
+    width: 100%; height: 50px; padding: 0 22px; border-radius: min(25px, calc(var(--radius) * 3)); border: 1px solid var(--line); outline: none;
     color: inherit; background: var(--field); font: inherit; font-size: 16px;
   }
   input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+  .tiles { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: min(640px, 100%); margin: 26px 0 0; }
+  .tiles h2 { width: 100%; margin: 0; text-align: center; font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 88px; padding: 10px 6px; border-radius: calc(var(--radius) + 4px);
+    color: var(--text); text-decoration: none; font-size: 12px; }
+  .tile:hover { background: color-mix(in srgb, var(--field) 80%, transparent); }
+  .icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: calc(var(--radius) + 4px); background: var(--field); border: 1px solid var(--line); font-weight: 600; }
+  .icon img { width: 22px; height: 22px; }
+  .name { width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: center; }
   ul { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 22px; margin: 28px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 13px; }
   kbd { padding: 1px 6px; margin-right: 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: 12px "Segoe UI", sans-serif; }
 </style>
 </head>
 <body>
   <div class="mark" aria-hidden="true"></div>
+  <!--clock{--><div class="clock"><div id="time"></div><div id="greeting"></div></div><script src="/clock.js"></script><!--}clock-->
   <h1>Ferrite</h1>
-  <a class="news" href="https://ferrite-home.localhost/whats-new" target="_blank">What's new<!--dot--></a>
-  <form action="https://duckduckgo.com/" method="get" role="search">
+  <!--whatsnew{--><a class="news" href="https://ferrite-home.localhost/whats-new" target="_blank">What's new<!--dot--></a><!--}whatsnew-->
+  <!--search{--><form action="https://duckduckgo.com/" method="get" role="search">
     <input name="q" placeholder="Search the web" aria-label="Search the web" autocomplete="off">
-  </form>
-  <ul>
+  </form><!--}search-->
+  <!--topsites{--><!--topsites--><!--}topsites-->
+  <!--bookmarks{--><!--bookmarks--><!--}bookmarks-->
+  <!--shortcuts{--><ul>
     <li><kbd>Ctrl T</kbd>New tab</li>
     <li><kbd>Ctrl L</kbd>Address bar</li>
     <li><kbd>Ctrl F</kbd>Find in page</li>
     <li><kbd>Ctrl ,</kbd>Settings</li>
-  </ul>
+  </ul><!--}shortcuts-->
 </body>
 </html>

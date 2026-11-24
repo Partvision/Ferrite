@@ -13,7 +13,21 @@ struct Release {
 }
 
 // Newest first. The top entry must be the version being built.
-const RELEASES: [Release; 3] = [
+const RELEASES: [Release; 4] = [
+    Release {
+        version: "0.4.5",
+        date: "2026-11-24",
+        new: &[
+            "Downloads, Bookmarks, History, Tab groups, quick Settings and Extensions open as a floating panel, a docked sidebar or a full page. Switch with the three buttons in each tool's title bar.",
+            "Floating panels can be dragged by their title, resized from their edges, made see-through and blur what's behind them.",
+            "An Extensions tool to turn installed extensions on or off and remove them.",
+            "Bookmark folders, including folders brought in when importing from Chromium browsers.",
+            "Gradient accent colors, toolbar density, corner roundness, and toolbar buttons you can reorder or hide.",
+            "New tab widgets (clock and greeting, most visited sites, bookmarks) and your own wallpaper.",
+            "Export your look as a theme file, or import one someone shared.",
+        ],
+        fixed: &[],
+    },
     Release {
         version: "0.4.0",
         date: "2026-11-24",

@@ -246,7 +246,7 @@ mod tests {
         let top = h.suggest("git", &[], 100, 5);
         assert_eq!(top[0].url, "https://www.github.com/");
         assert_eq!(top.len(), 2);
-        let bookmarks = [Entry { url: "https://github.com/rust-lang/rust".into(), title: "Rust".into() }];
+        let bookmarks = [Entry::new("https://github.com/rust-lang/rust", "Rust")];
         assert_eq!(h.suggest("git", &bookmarks, 100, 5)[0].url, "https://www.github.com/");
         assert!(h.suggest("   ", &[], 100, 5).is_empty());
         assert!(h.suggest("nothing here", &[], 100, 5).is_empty());
@@ -257,7 +257,7 @@ mod tests {
         let mut h = History::default();
         h.record("https://a.example/one", "Rust browser", 100);
         h.record("https://a.example/two", "Rust book", 100);
-        let bookmarks = [Entry { url: "https://rust.example/".into(), title: "Saved".into() }];
+        let bookmarks = [Entry::new("https://rust.example/", "Saved")];
         let found = h.suggest("rust browser", &bookmarks, 100, 5);
         assert_eq!(found.len(), 1);
         let found = h.suggest("rust", &bookmarks, 100, 5);

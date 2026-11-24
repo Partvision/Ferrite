@@ -10,9 +10,15 @@ pub fn name(entry: &Entry) -> &str {
     if entry.title.trim().is_empty() { history::host(&entry.url) } else { entry.title.trim() }
 }
 
-fn matches(entry: &Entry, words: &[String]) -> bool {
-    let haystack = format!("{} {}", entry.title, entry.url).to_lowercase();
+pub fn matches(entry: &Entry, words: &[String]) -> bool {
+    let haystack = format!("{} {} {}", entry.title, entry.url, entry.folder).to_lowercase();
     words.iter().all(|word| haystack.contains(word))
+}
+
+fn move_into(list: &mut [Entry], urls: &HashSet<String>, folder: &str) {
+    for entry in list.iter_mut().filter(|e| urls.contains(&e.url)) {
+        entry.folder = folder.trim().to_string();
+    }
 }
 
 /// Removes the bookmarks with these addresses and returns each with its old position, oldest first.
@@ -40,6 +46,10 @@ fn restore(list: &mut Vec<Entry>, removed: Vec<(usize, Entry)>) {
 
 impl Browser {
     /// Changes the bookmarks file, read fresh so another window's bookmarks are never saved over.
+    pub(crate) fn move_bookmarks(&mut self, urls: &HashSet<String>, folder: &str) {
+        self.edit_bookmarks(|list| move_into(list, urls, folder));
+    }
+
     fn edit_bookmarks(&mut self, edit: impl FnOnce(&mut Vec<Entry>)) {
         if self.shot.is_some() {
             return;
@@ -73,15 +83,40 @@ impl Browser {
         let known: HashSet<&str> = self.bookmarks.iter().map(|b| b.url.as_str()).collect();
         self.bookmark_selected.retain(|url| known.contains(url.as_str()));
         let chosen = self.bookmark_selected.len();
-        let (mut done, mut delete_chosen, mut undo) = (false, false, false);
+        let (mut done, mut delete_chosen, mut undo, mut layout, mut move_to) = (false, false, false, None, None);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Bookmarks").size(24.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 done = ui.button("Done").clicked();
+                layout = crate::modules::layout_switch(ui, crate::modules::Module::Bookmarks, crate::modules::Layout::Page);
                 let label = if chosen == 0 { "Delete selected".to_string() } else { format!("Delete {chosen} selected") };
                 delete_chosen = ui.add_enabled(chosen > 0, egui::Button::new(label)).clicked();
             });
         });
+        let mut folders: Vec<String> = Vec::new();
+        for entry in &self.bookmarks {
+            if !entry.folder.is_empty() && !folders.contains(&entry.folder) {
+                folders.push(entry.folder.clone());
+            }
+        }
+        if chosen > 0 {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("Move {chosen} to")).color(p.muted));
+                for folder in &folders {
+                    if ui.small_button(folder).clicked() {
+                        move_to = Some(folder.clone());
+                    }
+                }
+                if ui.small_button("No folder").clicked() {
+                    move_to = Some(String::new());
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.new_folder).hint_text("New folder").desired_width(130.0));
+                if ui.add_enabled(!self.new_folder.trim().is_empty(), egui::Button::new("Move").small()).clicked() {
+                    move_to = Some(self.new_folder.trim().to_string());
+                }
+            });
+        }
         ui.add_space(10.0);
         ui.add(egui::TextEdit::singleline(&mut self.bookmark_query).hint_text("Search bookmarks").desired_width(f32::INFINITY));
         let words: Vec<String> = self.bookmark_query.to_lowercase().split_whitespace().map(str::to_string).collect();
@@ -142,7 +177,8 @@ impl Browser {
                 let text_rect = Rect::from_min_max(pos2(rect.left() + 64.0, rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
                 let painter = ui.painter().with_clip_rect(text_rect.intersect(ui.clip_rect()));
                 painter.text(text_rect.left_top() + vec2(0.0, 5.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), p.text);
-                painter.text(text_rect.left_bottom() - vec2(0.0, 5.0), egui::Align2::LEFT_BOTTOM, &entry.url, egui::FontId::proportional(11.5), p.muted);
+                let place = if entry.folder.is_empty() { entry.url.clone() } else { format!("{}  ·  {}", entry.folder, entry.url) };
+                painter.text(text_rect.left_bottom() - vec2(0.0, 5.0), egui::Align2::LEFT_BOTTOM, place, egui::FontId::proportional(11.5), p.muted);
                 let delete = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
                 if icon_button(ui, delete, Icon::CloseWindow, &format!("Delete bookmark {title} {slot}"), true).clicked() {
                     delete_one = Some(entry.url.clone());
@@ -156,7 +192,11 @@ impl Browser {
                 self.bookmark_selected.remove(&url);
             }
         }
-        if let Some(url) = delete_one {
+        if let Some(folder) = move_to {
+            let urls = self.bookmark_selected.clone();
+            self.move_bookmarks(&urls, &folder);
+            self.new_folder.clear();
+        } else if let Some(url) = delete_one {
             self.delete_bookmarks(&HashSet::from([url]));
         } else if delete_chosen {
             let urls = self.bookmark_selected.clone();
@@ -166,7 +206,9 @@ impl Browser {
         } else if let Some(url) = open.filter(|url| allowed(url)) {
             self.go_to(url);
         }
-        if done {
+        if let Some(layout) = layout {
+            self.set_layout(crate::modules::Module::Bookmarks, layout);
+        } else if done {
             self.close_page();
         }
     }
@@ -177,7 +219,7 @@ mod tests {
     use super::*;
 
     fn entry(url: &str) -> Entry {
-        Entry { url: url.into(), title: String::new() }
+        Entry::new(url, "")
     }
 
     #[test]
@@ -192,9 +234,19 @@ mod tests {
     }
 
     #[test]
+    fn several_bookmarks_move_into_a_folder_together() {
+        let mut list = vec![entry("https://a.example/"), entry("https://b.example/"), entry("https://c.example/")];
+        move_into(&mut list, &HashSet::from(["https://a.example/".to_string(), "https://c.example/".to_string()]), "  Recipes ");
+        assert_eq!(list.iter().map(|e| e.folder.as_str()).collect::<Vec<_>>(), ["Recipes", "", "Recipes"]);
+        assert!(matches(&list[0], &["recipes".into()]), "search finds the folder name");
+        move_into(&mut list, &HashSet::from(["https://a.example/".to_string()]), "");
+        assert_eq!(list[0].folder, "");
+    }
+
+    #[test]
     fn untitled_bookmarks_show_their_site_and_search_finds_both() {
         assert_eq!(name(&entry("https://www.example.com/page")), "example.com");
-        let titled = Entry { url: "https://a.example/".into(), title: "  Recipes ".into() };
+        let titled = Entry::new("https://a.example/", "  Recipes ");
         assert_eq!(name(&titled), "Recipes");
         assert!(matches(&titled, &["recipes".into(), "a.example".into()]));
         assert!(!matches(&titled, &["news".into()]));
