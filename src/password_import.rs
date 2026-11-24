@@ -45,16 +45,18 @@ fn plain_key(key: &str) -> String {
     key.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-fn field(object: &Map<String, Value>, names: &[&str]) -> Option<String> {
+fn raw_field<'a>(object: &'a Map<String, Value>, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|name| {
         object
             .iter()
             .find(|(key, _)| plain_key(key) == *name)
             .and_then(|(_, value)| value.as_str())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
+            .filter(|text| !text.trim().is_empty())
     })
+}
+
+fn field(object: &Map<String, Value>, names: &[&str]) -> Option<String> {
+    raw_field(object, names).map(|text| text.trim().to_string())
 }
 
 /// Only web addresses are kept, so an import can't plant a script or local-file link.
@@ -93,7 +95,8 @@ fn login_from(item: &Value) -> Option<Login> {
         note = field(object, &["note", "notes", "comment", "comments"]);
         totp = field(object, &["totp", "otp", "otpauth", "totpuri"]);
     }
-    let password = field(inner, &PASSWORD_KEYS)?;
+    // Spaces can be part of a password, so it is kept exactly as written.
+    let password = raw_field(inner, &PASSWORD_KEYS)?.to_string();
     let username = field(inner, &["itemusername", "itememail"]).or_else(|| field(inner, &USER_KEYS));
     let url = urls.iter().find_map(|url| web_url(url));
     let name = name.or_else(|| url.as_deref().map(|u| crate::history::host(u).to_string())).unwrap_or_else(|| "Imported login".to_string());
@@ -239,6 +242,14 @@ mod tests {
         assert_eq!(out["items"][0]["type"], 1);
         assert_eq!(out["items"][0]["login"]["password"], "p\"w\\d");
         assert_eq!(out["items"][0]["login"]["uris"][0]["uri"], "https://a.example/");
+    }
+
+    #[test]
+    fn passwords_keep_their_spaces() {
+        let parsed = parse(r#"[{"url":"https://a.example/","username":" u ","password":"  two spaces  "},{"url":"b.example","password":"   "}]"#).unwrap();
+        assert_eq!(parsed.logins[0].password, "  two spaces  ");
+        assert_eq!(parsed.logins[0].username.as_deref(), Some("u"));
+        assert_eq!((parsed.logins.len(), parsed.skipped), (1, 1));
     }
 
     #[test]

@@ -81,6 +81,7 @@ const GENERIC_FOLDERS: [&str; 10] = ["user data", "profiles", "default", "data",
 const SQLITE_OPEN_READWRITE: c_int = 2;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
 // Microseconds in Chromium's clock start in 1601.
 const CHROMIUM_EPOCH_SECONDS: u64 = 11_644_473_600;
 
@@ -118,12 +119,17 @@ impl Database {
             let value = sqlite3_column_text(statement, column);
             (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
         };
-        while unsafe { sqlite3_step(statement) } == SQLITE_ROW {
+        let status = loop {
+            let status = unsafe { sqlite3_step(statement) };
+            if status != SQLITE_ROW {
+                break status;
+            }
             let numbers = unsafe { (sqlite3_column_int64(statement, 2), sqlite3_column_int64(statement, 3)) };
             row(text(0), text(1), numbers.0, numbers.1);
-        }
+        };
         unsafe { sqlite3_finalize(statement) };
-        Ok(())
+        // A damaged or locked file stops partway, which must not count as a finished import.
+        if status == SQLITE_DONE { Ok(()) } else { Err("the browser's data is damaged or in use, so it could not be read".into()) }
     }
 }
 
@@ -420,6 +426,23 @@ mod tests {
         assert_eq!(imported.bookmarks.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Site", "Deep"]);
         assert_eq!(imported.visits, [Visit { url: "https://site.example/".into(), title: "Site".into(), last: 1_700_000_000, count: 4 }]);
         assert!(!scratch.exists());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_history_file_is_an_error_not_an_empty_import() {
+        let profile = folder("damaged");
+        let history = profile.join("History");
+        database(&history,
+            "CREATE TABLE urls(url TEXT, title TEXT, visit_count INT, last_visit_time INT, hidden INT);
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 400)
+             INSERT INTO urls SELECT 'https://a.example/' || x, replace(hex(zeroblob(300)), '0', 't'), 1, 0, 0 FROM n;");
+        let mut bytes = fs::read(&history).unwrap();
+        assert!(bytes.len() > 40_000);
+        bytes[8192..].fill(0xA5);
+        fs::write(&history, bytes).unwrap();
+        let source = Source { name: "Test".into(), profile: profile.clone(), firefox: false, manual: false };
+        assert!(read(&source, &profile.join("scratch")).unwrap_err().contains("damaged"));
         fs::remove_dir_all(profile).unwrap();
     }
 

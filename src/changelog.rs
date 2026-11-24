@@ -1,0 +1,126 @@
+//! The What's new page. Each release lists only what it really shipped.
+
+use std::{fs, path::Path};
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const PAGE: &str = include_str!("whats_new.html");
+
+struct Release {
+    version: &'static str,
+    date: &'static str,
+    new: &'static [&'static str],
+    fixed: &'static [&'static str],
+}
+
+// Newest first. The top entry must be the version being built.
+const RELEASES: [Release; 2] = [
+    Release {
+        version: "0.3.0",
+        date: "2026-11-24",
+        new: &[
+            "Website icons in tabs and bookmarks, kept on this PC so they show straight away.",
+            "Bookmarks show their titles instead of web addresses. Point at one to see its full address.",
+            "This What's new page, opened from the start page.",
+        ],
+        fixed: &[
+            "Password imports keep every character, including spaces at the start or end.",
+            "Imports now report a failure when another browser's data can't be read, instead of claiming success.",
+            "Ad blocking starts with your saved rules straight away and updates them in the background.",
+            "History set to \"This session\" is no longer kept after you close Ferrite.",
+        ],
+    },
+    Release {
+        version: "0.2.0",
+        date: "2026-11-23",
+        new: &[
+            "Automatic updates. Ferrite checks once a day and installs signed updates when you close it.",
+            "Update controls in Settings, under General.",
+        ],
+        fixed: &[],
+    },
+];
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+fn readable_date(date: &str) -> String {
+    let mut parts = date.split('-');
+    let (year, month, day) = (parts.next().unwrap_or(""), parts.next().and_then(|m| m.parse::<usize>().ok()), parts.next().and_then(|d| d.parse::<u32>().ok()));
+    match (month.and_then(|m| MONTHS.get(m.wrapping_sub(1))), day) {
+        (Some(month), Some(day)) => format!("{month} {day}, {year}"),
+        _ => date.to_string(),
+    }
+}
+
+fn list(title: &str, items: &[&str]) -> String {
+    let body = if items.is_empty() {
+        "<p class=\"none\">Nothing in this release.</p>".to_string()
+    } else {
+        format!("<ul>{}</ul>", items.iter().map(|item| format!("<li>{item}</li>")).collect::<String>())
+    };
+    format!("<h3>{title}</h3>{body}")
+}
+
+/// The page, in the given theme colours.
+pub fn page(theme: &str) -> String {
+    let releases: String = RELEASES
+        .iter()
+        .map(|r| {
+            let current = if r.version == CURRENT { "<span class=\"current\">Installed</span>" } else { "" };
+            format!(
+                "<article><header><h2>Version {}</h2><time datetime=\"{}\">{}</time>{current}</header>{}{}</article>",
+                r.version,
+                r.date,
+                readable_date(r.date),
+                list("New", r.new),
+                list("Fixed", r.fixed),
+            )
+        })
+        .collect();
+    PAGE.replace("/*theme*/", theme).replace("<!--releases-->", &releases)
+}
+
+fn seen_file(data: &Path) -> std::path::PathBuf {
+    data.join("WhatsNew.txt")
+}
+
+/// True until this version's changes have been opened once.
+pub fn unseen(data: &Path) -> bool {
+    fs::read_to_string(seen_file(data)).map_or(true, |seen| seen.trim() != CURRENT)
+}
+
+pub fn mark_seen(data: &Path) {
+    let _ = crate::saved::write_text(&seen_file(data), CURRENT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_entry_is_this_version_and_entries_are_complete() {
+        assert_eq!(RELEASES[0].version, CURRENT);
+        for pair in RELEASES.windows(2) {
+            assert!(pair[0].date > pair[1].date, "{} is not newer than {}", pair[0].version, pair[1].version);
+        }
+        for release in &RELEASES {
+            assert!(!release.new.is_empty() || !release.fixed.is_empty(), "{}", release.version);
+            assert!(release.new.iter().chain(release.fixed).all(|item| !item.contains(['<', '>', '&'])));
+        }
+        assert_eq!(readable_date("2026-11-24"), "November 24, 2026");
+    }
+
+    #[test]
+    fn the_page_lists_every_release_and_the_dot_clears_once_seen() {
+        let page = page(":root{--bg:#000}");
+        assert!(page.contains(":root{--bg:#000}") && page.contains("Version 0.3.0") && page.contains("Version 0.2.0"));
+        assert!(page.contains("<h3>New</h3>") && page.contains("<h3>Fixed</h3>") && !page.contains("<!--releases-->"));
+        let data = std::env::temp_dir().join(format!("ferrite-whats-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        assert!(unseen(&data));
+        mark_seen(&data);
+        assert!(!unseen(&data));
+        fs::write(seen_file(&data), "0.1.0").unwrap();
+        assert!(unseen(&data));
+        fs::remove_dir_all(data).unwrap();
+    }
+}

@@ -123,11 +123,12 @@ pub struct Settings {
     pub search: usize,
     pub sleep_tabs: bool,
     pub preload: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { base: 0, accent: ACCENTS[0].1, side_tabs: false, ad_blocker: true, history_days: Some(30), search: 0, sleep_tabs: true, preload: false }
+        Self { base: 0, accent: ACCENTS[0].1, side_tabs: false, ad_blocker: true, history_days: Some(30), search: 0, sleep_tabs: true, preload: false, auto_update: true }
     }
 }
 
@@ -157,6 +158,7 @@ impl Settings {
                 }
                 "sleep_tabs" => settings.sleep_tabs = value != "off",
                 "preload" => settings.preload = value == "on",
+                "auto_update" => settings.auto_update = value != "off",
                 "history" => {
                     let days = if value == "off" { Some(None) } else { value.parse().ok().map(Some) };
                     if let Some(days) = days.filter(|d| HISTORY_CHOICES.iter().any(|(choice, _)| choice == d)) {
@@ -172,7 +174,7 @@ impl Settings {
     pub fn render(&self) -> String {
         let [r, g, b] = self.accent;
         format!(
-            "base={}\naccent=#{r:02x}{g:02x}{b:02x}\ntabs={}\nad_blocker={}\nhistory={}\nsearch={}\nsleep_tabs={}\npreload={}\n",
+            "base={}\naccent=#{r:02x}{g:02x}{b:02x}\ntabs={}\nad_blocker={}\nhistory={}\nsearch={}\nsleep_tabs={}\npreload={}\nauto_update={}\n",
             self.base,
             if self.side_tabs { "side" } else { "top" },
             if self.ad_blocker { "on" } else { "off" },
@@ -180,6 +182,7 @@ impl Settings {
             self.search,
             if self.sleep_tabs { "on" } else { "off" },
             if self.preload { "on" } else { "off" },
+            if self.auto_update { "on" } else { "off" },
         )
     }
 
@@ -207,7 +210,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip() {
         for history_days in [None, Some(0), Some(1), Some(7), Some(30)] {
-            let settings = Settings { base: 3, accent: [1, 171, 255], side_tabs: true, ad_blocker: false, history_days, search: 5, sleep_tabs: false, preload: true };
+            let settings = Settings { base: 3, accent: [1, 171, 255], side_tabs: true, ad_blocker: false, history_days, search: 5, sleep_tabs: false, preload: true, auto_update: false };
             assert_eq!(Settings::parse(&settings.render()), settings);
         }
     }

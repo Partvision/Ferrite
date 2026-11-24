@@ -132,17 +132,22 @@ fn looks_like_list(text: &str) -> bool {
     text.len() > 1000 && text.trim_start().starts_with(['[', '!'])
 }
 
-/// Returns the compiled rules, refreshing them from the lists when they are a week old.
+/// The rules compiled last time, if they still load, so blocking is strict from the first page.
+pub fn cached(folder: &Path) -> Option<Vec<u8>> {
+    fs::read(folder.join("filters.dat")).ok().filter(|bytes| Engine::default().deserialize(bytes).is_ok())
+}
+
+/// True when the saved rules are missing or a week old.
+pub fn needs_refresh(folder: &Path) -> bool {
+    let age = fs::metadata(folder.join("filters.dat")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    !age.is_some_and(|age| age < REFRESH_AFTER)
+}
+
+/// Downloads the lists and compiles them; with no download and rules already in use, it changes nothing.
 // shortcut: lists refresh only at start, a timer would help a window left open for weeks.
-pub fn prepare(folder: &Path, may_download: bool) -> Result<Vec<u8>, String> {
+pub fn refresh(folder: &Path, have_rules: bool) -> Result<Vec<u8>, String> {
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let cache = folder.join("filters.dat");
-    let saved = fs::read(&cache).ok().filter(|bytes| Engine::default().deserialize(bytes).is_ok());
-    let age = fs::metadata(&cache).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    if !may_download || (saved.is_some() && age.is_some_and(|age| age < REFRESH_AFTER)) {
-        return saved.ok_or_else(|| "the filter lists are not downloaded yet".to_string());
-    }
-
     let mut fetched = 0;
     for (name, url) in LISTS {
         let path = folder.join(format!("{name}.txt"));
@@ -156,8 +161,8 @@ pub fn prepare(folder: &Path, may_download: bool) -> Result<Vec<u8>, String> {
             let _ = fs::remove_file(&part);
         }
     }
-    if let (0, Some(saved)) = (fetched, &saved) {
-        return Ok(saved.clone());
+    if fetched == 0 && have_rules {
+        return Err("the filter lists could not be downloaded".into());
     }
 
     let mut set = FilterSet::new(false);
@@ -247,6 +252,19 @@ mod tests {
         restored.deserialize(&engine().serialize()).unwrap();
         assert!(should_block(Some(&restored), "https://tracker.example/t.js", "https://a.example/", "script", "GET"));
         assert!(Engine::default().deserialize(b"not a rules file").is_err());
+    }
+
+    #[test]
+    fn saved_rules_load_without_waiting_for_a_download() {
+        let folder = std::env::temp_dir().join(format!("ferrite-filters-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        assert!(cached(&folder).is_none() && needs_refresh(&folder));
+        fs::write(folder.join("filters.dat"), b"not a rules file").unwrap();
+        assert!(cached(&folder).is_none());
+        fs::write(folder.join("filters.dat"), engine().serialize()).unwrap();
+        assert!(cached(&folder).is_some() && !needs_refresh(&folder));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
