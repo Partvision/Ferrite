@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adblock;
+mod bookmarks_page;
 mod changelog;
 mod downloads;
+mod groups;
 mod history;
 mod icons;
 mod importer;
@@ -234,6 +236,7 @@ fn accelerator(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Command> 
         (VK_COMMA, false) => Some(Command::Settings),
         (k, false) if k == 'H' as u32 => Some(Command::History),
         (k, false) if k == 'J' as u32 => Some(Command::Downloads),
+        (k, true) if k == 'O' as u32 => Some(Command::Bookmarks),
         _ => None,
     }
 }
@@ -254,6 +257,7 @@ enum Command {
     Settings,
     History,
     Downloads,
+    Bookmarks,
 }
 
 /// The app's own pages, drawn in place of the web page.
@@ -262,6 +266,7 @@ enum ShellPage {
     Settings,
     History,
     Downloads,
+    Bookmarks,
 }
 
 #[derive(Clone, Copy)]
@@ -347,6 +352,7 @@ struct Tab {
     hidden_since: Option<Instant>,
     asleep: bool,
     preload_added: bool,
+    group: Option<u64>,
 }
 
 impl Tab {
@@ -449,6 +455,12 @@ struct Browser {
     update_allowed: bool,
     update_restart: bool,
     icons: HashMap<String, egui::TextureHandle>,
+    placeholder: egui::TextureHandle,
+    groups: Vec<saved::Group>,
+    next_group: u64,
+    bookmark_query: String,
+    bookmark_selected: HashSet<String>,
+    bookmark_undo: Vec<(usize, Entry)>,
 }
 
 impl Browser {
@@ -566,6 +578,12 @@ impl Browser {
             update_allowed,
             update_restart: false,
             icons: HashMap::new(),
+            placeholder: ctx.load_texture("placeholder-icon", icons::placeholder(), egui::TextureOptions::LINEAR),
+            groups: Vec::new(),
+            next_group: 1,
+            bookmark_query: String::new(),
+            bookmark_selected: HashSet::new(),
+            bookmark_undo: Vec::new(),
         }
     }
 
@@ -623,6 +641,7 @@ impl Browser {
                     hidden_since: None,
                     asleep: false,
                     preload_added: false,
+                    group: None,
                 });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
@@ -633,15 +652,13 @@ impl Browser {
     }
 
     fn restore_tabs(&mut self, frame: &eframe::Frame) {
-        let (active, entries) = if self.session_lock.is_some() {
-            saved::read_session(&self.data.join("Session.txt"))
-        } else {
-            (0, Vec::new())
-        };
-        for entry in entries.into_iter().filter(|e| allowed(&e.url)) {
+        let session = if self.session_lock.is_some() { saved::read_session(&self.data.join("Session.txt")) } else { saved::Session::default() };
+        let (active, groups) = (session.active, session.groups);
+        for (entry, group) in session.tabs.into_iter().filter(|(e, _)| allowed(&e.url)) {
             let id = self.next_id;
             self.next_id += 1;
             self.tabs.push(Tab {
+                group: group.filter(|g| groups.iter().any(|known| known.id == *g)),
                 id,
                 view: None,
                 title: entry.title,
@@ -656,6 +673,9 @@ impl Browser {
                 crashed_at: None,
             });
         }
+        self.next_group = groups.iter().map(|g| g.id + 1).max().unwrap_or(1);
+        self.groups = groups;
+        self.prune_groups();
         self.active = active.min(self.tabs.len().saturating_sub(1));
         match self.start_url.take() {
             Some(url) => self.open_tab(frame, &url),
@@ -683,9 +703,9 @@ impl Browser {
         if self.session_lock.is_none() {
             return;
         }
-        let entries: Vec<Entry> =
-            self.tabs.iter().map(|t| Entry { url: t.url.clone(), title: t.title.clone() }).collect();
-        if let Err(e) = saved::write_session(&self.data.join("Session.txt"), self.active, &entries) {
+        let tabs: Vec<(Entry, Option<u64>)> =
+            self.tabs.iter().map(|t| (Entry { url: t.url.clone(), title: t.title.clone() }, t.group)).collect();
+        if let Err(e) = saved::write_session(&self.data.join("Session.txt"), self.active, &tabs, &self.groups) {
             eprintln!("could not save the open tabs: {e}");
         }
         if self.downloads_dirty.replace(false)
@@ -1156,6 +1176,7 @@ impl Browser {
             self.close_page();
         }
         let closed = self.tabs.remove(index);
+        self.prune_groups();
         if !closed.url.starts_with(HOME) {
             self.closed.push(Entry { url: closed.url, title: closed.title });
             if self.closed.len() > 25 {
@@ -1294,6 +1315,10 @@ impl Browser {
             }
             ShellPage::History => self.history_view_stale = true,
             ShellPage::Downloads => {}
+            ShellPage::Bookmarks => {
+                self.bookmark_selected.clear();
+                self.bookmark_undo.clear();
+            }
         }
         self.page = Some(page);
         if let Some(view) = self.view() {
@@ -1506,6 +1531,7 @@ impl Browser {
             Command::Settings => self.toggle_page(ShellPage::Settings),
             Command::History => self.toggle_page(ShellPage::History),
             Command::Downloads => self.toggle_page(ShellPage::Downloads),
+            Command::Bookmarks => self.toggle_page(ShellPage::Bookmarks),
         }
     }
 
@@ -1698,6 +1724,7 @@ impl Browser {
             (Modifiers::COMMAND, Key::Comma, Command::Settings),
             (Modifiers::COMMAND, Key::H, Command::History),
             (Modifiers::COMMAND, Key::J, Command::Downloads),
+            (Modifiers::COMMAND | Modifiers::SHIFT, Key::O, Command::Bookmarks),
             (Modifiers::COMMAND, Key::R, Command::Reload),
             (Modifiers::NONE, Key::F5, Command::Reload),
             (Modifiers::ALT, Key::ArrowLeft, Command::Back),
@@ -1822,29 +1849,56 @@ impl Browser {
         });
     }
 
-    fn bookmark_bar(&mut self, ui: &mut egui::Ui) {
-        let mut open = None;
+    fn bookmark_bar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let full = ui.max_rect();
+        let manage = Rect::from_center_size(pos2(full.right() - 14.0, full.center().y), Vec2::splat(24.0));
+        let mut show_all = icon_button(ui, manage, Icon::List, "All bookmarks (Ctrl+Shift+O)", true).clicked();
+        let area = Rect::from_min_max(full.min, pos2(manage.left() - 6.0, full.bottom()));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let (mut open, mut new_tab, mut delete) = (None, None, None);
         egui::ScrollArea::horizontal()
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
+            .show(&mut bar, |ui| {
                 ui.horizontal_centered(|ui| {
                     for bookmark in &self.bookmarks {
-                        let name = if bookmark.title.trim().is_empty() { history::host(&bookmark.url) } else { bookmark.title.trim() };
+                        let name = bookmarks_page::name(bookmark);
                         let mut label: String = name.chars().take(24).collect();
                         if name.chars().count() > 24 {
                             label.push_str("...");
                         }
                         let text = egui::RichText::new(label).size(12.5).color(palette().text);
-                        let button = match self.icon(&bookmark.url) {
-                            Some(icon) => egui::Button::image_and_text(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(14.0)), text),
-                            None => egui::Button::new(text),
+                        let (texture, tint) = match self.icon(&bookmark.url) {
+                            Some(icon) => (icon, Color32::WHITE),
+                            None => (&self.placeholder, palette().muted),
                         };
-                        if ui.add(button.frame(false)).on_hover_text(&bookmark.url).clicked() {
+                        let image = egui::Image::new(texture).tint(tint).fit_to_exact_size(Vec2::splat(14.0));
+                        let response = ui.add(egui::Button::image_and_text(image, text).frame(false)).on_hover_text(&bookmark.url);
+                        if response.clicked() {
                             open = Some(bookmark.url.clone());
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Open in new tab").clicked() {
+                                new_tab = Some(bookmark.url.clone());
+                            }
+                            if ui.button("Delete bookmark").clicked() {
+                                delete = Some(bookmark.url.clone());
+                            }
+                            if ui.button("All bookmarks").clicked() {
+                                show_all = true;
+                            }
+                        });
                     }
                 });
             });
+        if let Some(url) = delete {
+            self.delete_bookmarks(&HashSet::from([url]));
+        }
+        if show_all {
+            self.open_page(ShellPage::Bookmarks);
+        }
+        if let Some(url) = new_tab.filter(|url| allowed(url)) {
+            self.open_tab(frame, &url);
+        }
         if let Some(url) = open.filter(|url| allowed(url)) {
             self.close_page();
             if let Some(view) = self.view() {
@@ -1854,8 +1908,8 @@ impl Browser {
         }
     }
 
-    /// Draws one tab and says whether it was picked or asked to close.
-    fn paint_tab(&self, ui: &mut egui::Ui, index: usize, rect: Rect, radius: CornerRadius, show_close: bool) -> (bool, bool) {
+    /// Draws one tab and says whether it was picked, asked to close, or moved between groups.
+    fn paint_tab(&self, ui: &mut egui::Ui, index: usize, rect: Rect, radius: CornerRadius, show_close: bool) -> (bool, bool, Option<groups::TabAction>) {
         let tab = &self.tabs[index];
         let id = ui.scope_id().with(("tab", tab.id));
         let response = ui.interact(rect, id, Sense::click());
@@ -1866,6 +1920,12 @@ impl Browser {
         let p = palette();
         let fill = if active { p.bar } else if response.hovered() { p.hover } else { p.bg };
         ui.painter().rect_filled(rect, radius, fill);
+        if let Some(group) = tab.group.and_then(|id| self.group(id)) {
+            let y = rect.bottom() - 1.5;
+            ui.painter().line_segment([pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)], Stroke::new(2.5, groups::color(group)));
+        }
+        let mut action = None;
+        response.context_menu(|ui| action = self.tab_menu(ui, index));
 
         let close_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(18.0));
         let dot = pos2(rect.left() + 13.0, rect.center().y);
@@ -1877,6 +1937,9 @@ impl Browser {
         } else if let Some(icon) = self.icon(&tab.url) {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             ui.painter().image(icon.id(), Rect::from_center_size(dot, Vec2::splat(16.0)), uv, Color32::WHITE);
+        } else if icons::key(&tab.url).is_some() {
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            ui.painter().image(self.placeholder.id(), Rect::from_center_size(dot, Vec2::splat(16.0)), uv, p.muted);
         } else {
             ui.painter().circle_filled(dot, 3.0, if active { p.accent } else { p.disabled });
         }
@@ -1901,7 +1964,7 @@ impl Browser {
             ui.painter().line_segment([c + vec2(3.5, -3.5), c + vec2(-3.5, 3.5)], stroke);
             close |= response.clicked();
         }
-        (selected, close)
+        (selected, close, action)
     }
 
     fn tab_list(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -1911,19 +1974,48 @@ impl Browser {
             self.open_tab(frame, HOME);
             self.request_address_focus();
         }
-        let (mut select, mut close) = (None, None);
+        let (mut select, mut close, mut tab_action, mut group_action) = (None, None, None, None);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let width = ui.available_width();
+            let mut previous = None;
             for index in 0..self.tabs.len() {
+                let group = self.tabs[index].group;
+                if let Some(id) = group.filter(|_| group != previous) {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                    group_action = self.group_chip(ui, rect, id, true).map(|action| (id, action)).or(group_action);
+                }
+                previous = group;
+                if !self.tab_shown(index) {
+                    continue;
+                }
                 let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-                let (selected, closed) = self.paint_tab(ui, index, rect, CornerRadius::same(7), true);
+                let rect = if group.is_some() { rect.with_min_x(rect.left() + 10.0) } else { rect };
+                let (selected, closed, action) = self.paint_tab(ui, index, rect, CornerRadius::same(7), true);
                 select = if selected { Some(index) } else { select };
                 close = if closed { Some(index) } else { close };
+                tab_action = action.map(|action| (index, action)).or(tab_action);
             }
         });
-        if let Some(index) = close {
-            self.close(index, ui.ctx(), frame);
+        self.finish_tab_clicks(ui.ctx(), frame, select, close, tab_action, group_action);
+    }
+
+    /// Applies what was clicked in the tabs once they are drawn, so no index changes mid-drawing.
+    fn finish_tab_clicks(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        select: Option<usize>,
+        close: Option<usize>,
+        tab_action: Option<(usize, groups::TabAction)>,
+        group_action: Option<(u64, groups::GroupAction)>,
+    ) {
+        if let Some((id, action)) = group_action {
+            self.run_group_action(id, action, ctx, frame);
+        } else if let Some((index, action)) = tab_action {
+            self.run_tab_action(index, action);
+        } else if let Some(index) = close {
+            self.close(index, ctx, frame);
         } else if let Some(index) = select {
             self.select(index, frame);
         }
@@ -2108,29 +2200,51 @@ impl Browser {
     /// Draws the tabs between `left` and `right` and returns where they end.
     fn tab_strip(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, left: f32, right: f32) -> f32 {
         let full = ui.max_rect();
-        let count = self.tabs.len().max(1) as f32;
-        let width = ((right - left - 34.0) / count).clamp(16.0, 230.0);
-        let (mut select, mut close) = (None, None);
-        let mut x = left;
+        // A group's label comes before its first tab; a collapsed group hides its other tabs.
+        let mut items: Vec<Result<usize, (u64, f32)>> = Vec::new();
+        let mut previous = None;
         for index in 0..self.tabs.len() {
-            let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + width - 2.0, full.bottom()));
-            x += width;
-            let show_close = width > 70.0 || (index == self.active && width > 40.0);
-            let radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
-            let (selected, closed) = self.paint_tab(ui, index, rect, radius, show_close);
-            select = if selected { Some(index) } else { select };
-            close = if closed { Some(index) } else { close };
+            let group = self.tabs[index].group;
+            if let Some(group) = group.filter(|_| group != previous).and_then(|id| self.group(id)) {
+                let text = self.chip_text(group);
+                let measured = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.0), Color32::WHITE).size().x;
+                items.push(Err((group.id, (measured + 22.0).clamp(26.0, 150.0))));
+            }
+            previous = group;
+            if self.tab_shown(index) {
+                items.push(Ok(index));
+            }
+        }
+        let labels: f32 = items.iter().filter_map(|item| item.err().map(|(_, w)| w)).sum();
+        let count = items.iter().filter(|item| item.is_ok()).count().max(1) as f32;
+        let width = ((right - left - 34.0 - labels) / count).clamp(16.0, 230.0);
+        let (mut select, mut close, mut tab_action, mut group_action) = (None, None, None, None);
+        let mut x = left;
+        for item in items {
+            match item {
+                Err((id, chip)) => {
+                    let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + chip - 3.0, full.bottom()));
+                    x += chip;
+                    group_action = self.group_chip(ui, rect, id, false).map(|action| (id, action)).or(group_action);
+                }
+                Ok(index) => {
+                    let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + width - 2.0, full.bottom()));
+                    x += width;
+                    let show_close = width > 70.0 || (index == self.active && width > 40.0);
+                    let radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+                    let (selected, closed, action) = self.paint_tab(ui, index, rect, radius, show_close);
+                    select = if selected { Some(index) } else { select };
+                    close = if closed { Some(index) } else { close };
+                    tab_action = action.map(|action| (index, action)).or(tab_action);
+                }
+            }
         }
         let plus = Rect::from_center_size(pos2(x + 16.0, full.center().y + 3.0), Vec2::splat(26.0));
         if icon_button(ui, plus, Icon::Plus, "New tab (Ctrl+T)", true).clicked() {
             self.open_tab(frame, HOME);
             self.request_address_focus();
         }
-        if let Some(index) = close {
-            self.close(index, ui.ctx(), frame);
-        } else if let Some(index) = select {
-            self.select(index, frame);
-        }
+        self.finish_tab_clicks(ui.ctx(), frame, select, close, tab_action, group_action);
         plus.right() + 2.0
     }
 
@@ -2386,7 +2500,7 @@ impl Browser {
             egui::Panel::top("bookmarks")
                 .exact_size(30.0)
                 .frame(egui::Frame::new().fill(palette().bar).inner_margin(egui::Margin::symmetric(10, 0)))
-                .show(ui, |ui| self.bookmark_bar(ui));
+                .show(ui, |ui| self.bookmark_bar(ui, frame));
         }
         if self.notice.is_some() {
             egui::Panel::top("notice")
@@ -2555,6 +2669,7 @@ impl eframe::App for Browser {
                     Some(ShellPage::Settings) => self.settings_page(ui, frame),
                     Some(ShellPage::History) => self.history_page(ui),
                     Some(ShellPage::Downloads) => self.downloads_page(ui),
+                    Some(ShellPage::Bookmarks) => self.bookmarks_page(ui),
                     None => {
                         if let Some(error) = &self.error {
                             ui.centered_and_justified(|ui| ui.colored_label(palette().text, error.as_str()));
@@ -2901,6 +3016,7 @@ enum Icon {
     Gear,
     Clock,
     Download,
+    List,
 }
 
 fn icon_button(ui: &mut egui::Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> egui::Response {
@@ -2997,6 +3113,12 @@ fn paint_icon(painter: &egui::Painter, c: Pos2, icon: Icon, stroke: Stroke) {
                 let a = i as f32 * std::f32::consts::FRAC_PI_4;
                 let spoke = vec2(a.cos(), a.sin());
                 painter.line_segment([c + spoke * 5.2, c + spoke * 7.6], stroke);
+            }
+        }
+        Icon::List => {
+            for y in [-4.5, 0.0, 4.5] {
+                painter.circle_filled(c + vec2(-5.5, y), 1.1, stroke.color);
+                line(&[(-2.5, y), (6.0, y)]);
             }
         }
         Icon::Star | Icon::StarOn => {

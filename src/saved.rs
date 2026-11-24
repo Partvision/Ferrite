@@ -53,14 +53,62 @@ pub fn write(path: &Path, entries: &[Entry]) -> io::Result<()> {
     write_text(path, &render(entries))
 }
 
-pub fn read_session(path: &Path) -> (usize, Vec<Entry>) {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let (first, rest) = text.split_once('\n').unwrap_or(("", ""));
-    (first.trim().parse().unwrap_or(0), parse(rest))
+/// A named, coloured run of neighbouring tabs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    pub color: usize,
+    pub collapsed: bool,
 }
 
-pub fn write_session(path: &Path, active: usize, entries: &[Entry]) -> io::Result<()> {
-    write_text(path, &format!("{active}\n{}", render(entries)))
+#[derive(Debug, Default, PartialEq)]
+pub struct Session {
+    pub active: usize,
+    pub tabs: Vec<(Entry, Option<u64>)>,
+    pub groups: Vec<Group>,
+}
+
+fn clean(text: &str) -> String {
+    text.replace(['\t', '\r', '\n'], " ")
+}
+
+// Group lines start with "#group", which older versions skip because it isn't a web address.
+pub fn read_session(path: &Path) -> Session {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let (first, rest) = text.split_once('\n').unwrap_or(("", ""));
+    let mut session = Session { active: first.trim().parse().unwrap_or(0), ..Session::default() };
+    for line in rest.lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('\t');
+        let url = fields.next().unwrap_or("");
+        if url == "#group" {
+            let (id, color, collapsed) = (fields.next().and_then(|v| v.parse().ok()), fields.next().and_then(|v| v.parse().ok()), fields.next());
+            if let (Some(id), Some(color)) = (id, color) {
+                let name = fields.next().unwrap_or("").to_string();
+                session.groups.push(Group { id, name, color, collapsed: collapsed == Some("1") });
+            }
+        } else {
+            let title = fields.next().unwrap_or("").to_string();
+            let group = fields.next().and_then(|v| v.parse().ok());
+            session.tabs.push((Entry { url: url.to_string(), title }, group));
+        }
+    }
+    session
+}
+
+pub fn write_session(path: &Path, active: usize, tabs: &[(Entry, Option<u64>)], groups: &[Group]) -> io::Result<()> {
+    let mut text = format!("{active}\n");
+    for group in groups {
+        text.push_str(&format!("#group\t{}\t{}\t{}\t{}\n", group.id, group.color, u8::from(group.collapsed), clean(&group.name)));
+    }
+    for (entry, group) in tabs.iter().filter(|(e, _)| !e.url.contains(['\t', '\r', '\n'])) {
+        text.push_str(&format!("{}\t{}", entry.url, clean(&entry.title)));
+        if let Some(group) = group {
+            text.push_str(&format!("\t{group}"));
+        }
+        text.push('\n');
+    }
+    write_text(path, &text)
 }
 
 /// Held for as long as this window owns the saved tabs; a second window gets `None`.
@@ -90,9 +138,15 @@ mod tests {
     fn session_survives_a_round_trip() {
         let dir = folder("session");
         let path = dir.join("Session.txt");
-        let tabs = [entry("https://a.example/", "A"), entry("https://b.example/?q=1", "")];
-        write_session(&path, 1, &tabs).unwrap();
-        assert_eq!(read_session(&path), (1, tabs.to_vec()));
+        let tabs = vec![(entry("https://a.example/", "A"), Some(7)), (entry("https://b.example/?q=1", ""), None)];
+        let groups = vec![Group { id: 7, name: "Work\tstuff".into(), color: 2, collapsed: true }];
+        write_session(&path, 1, &tabs, &groups).unwrap();
+        let read = read_session(&path);
+        assert_eq!((read.active, read.tabs), (1, tabs));
+        assert_eq!(read.groups, [Group { id: 7, name: "Work stuff".into(), color: 2, collapsed: true }]);
+        // A session saved before groups existed still opens.
+        fs::write(&path, "0\nhttps://old.example/\tOld\n").unwrap();
+        assert_eq!(read_session(&path).tabs, [(entry("https://old.example/", "Old"), None)]);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -22,6 +22,28 @@ pub fn key(url: &str) -> Option<String> {
     plain.then(|| host.to_string())
 }
 
+/// A plain globe drawn in white, tinted with the theme, for sites whose icon isn't saved yet.
+pub fn placeholder() -> egui::ColorImage {
+    let size = SIZE as usize;
+    let centre = (SIZE as f32 - 1.0) / 2.0;
+    let radius = centre - 2.5;
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let (dx, dy) = (x as f32 - centre, y as f32 - centre);
+            let from_centre = (dx * dx + dy * dy).sqrt();
+            let mut nearest = (from_centre - radius).abs();
+            if from_centre < radius {
+                let meridian = ((dx / (radius * 0.45)).powi(2) + (dy / radius).powi(2)).sqrt();
+                nearest = nearest.min(dy.abs()).min((meridian - 1.0).abs() * radius * 0.45);
+            }
+            let alpha = (1.7 - nearest).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0) as u8]);
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba)
+}
+
 fn shrink(png: &[u8]) -> Option<DynamicImage> {
     let image = image::load_from_memory_with_format(png, ImageFormat::Png).ok()?;
     Some(if image.width() > SIZE || image.height() > SIZE { image.thumbnail(SIZE, SIZE) } else { image })
@@ -78,6 +100,16 @@ mod tests {
         for url in [crate::HOME, "file:///C:/x", "chrome-extension://abc/x", "https://[::1]/", "https://a%2fb/", "https://..\\x/"] {
             assert_eq!(key(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn the_placeholder_is_a_drawn_outline() {
+        let image = placeholder();
+        assert_eq!(image.size, [32, 32]);
+        let alpha = |x: usize, y: usize| image.pixels[y * 32 + x].a();
+        assert_eq!(alpha(0, 0), 0, "corners stay clear");
+        assert!(alpha(16, 16) > 200, "the equator crosses the middle");
+        assert!(alpha(16, 2) > 100, "the outline is drawn");
     }
 
     #[test]

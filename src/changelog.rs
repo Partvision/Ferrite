@@ -13,7 +13,18 @@ struct Release {
 }
 
 // Newest first. The top entry must be the version being built.
-const RELEASES: [Release; 2] = [
+const RELEASES: [Release; 3] = [
+    Release {
+        version: "0.4.0",
+        date: "2026-11-24",
+        new: &[
+            "Tab groups. Right-click a tab to group it, click a group's label to collapse or expand it, and right-click the label to name, colour, ungroup or close it.",
+            "A Bookmarks page, opened with Ctrl+Shift+O or the list button on the bookmarks bar, where you can tick several bookmarks and delete them at once, with an Undo.",
+            "Right-click a bookmark on the bookmarks bar to delete it or open it in a new tab.",
+            "Sites without a saved icon show a globe until their own icon loads.",
+        ],
+        fixed: &[],
+    },
     Release {
         version: "0.3.0",
         date: "2026-11-24",
@@ -99,8 +110,10 @@ mod tests {
     #[test]
     fn the_newest_entry_is_this_version_and_entries_are_complete() {
         assert_eq!(RELEASES[0].version, CURRENT);
+        let numbers = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap()).collect::<Vec<_>>();
         for pair in RELEASES.windows(2) {
-            assert!(pair[0].date > pair[1].date, "{} is not newer than {}", pair[0].version, pair[1].version);
+            assert!(numbers(pair[0].version) > numbers(pair[1].version), "{} is not newer than {}", pair[0].version, pair[1].version);
+            assert!(pair[0].date >= pair[1].date, "{} is dated before {}", pair[0].version, pair[1].version);
         }
         for release in &RELEASES {
             assert!(!release.new.is_empty() || !release.fixed.is_empty(), "{}", release.version);
@@ -112,7 +125,7 @@ mod tests {
     #[test]
     fn the_page_lists_every_release_and_the_dot_clears_once_seen() {
         let page = page(":root{--bg:#000}");
-        assert!(page.contains(":root{--bg:#000}") && page.contains("Version 0.3.0") && page.contains("Version 0.2.0"));
+        assert!(page.contains(":root{--bg:#000}") && page.contains("Version 0.4.0") && page.contains("Version 0.3.0") && page.contains("Version 0.2.0"));
         assert!(page.contains("<h3>New</h3>") && page.contains("<h3>Fixed</h3>") && !page.contains("<!--releases-->"));
         let data = std::env::temp_dir().join(format!("ferrite-whats-new-{}", std::process::id()));
         let _ = fs::remove_dir_all(&data);
