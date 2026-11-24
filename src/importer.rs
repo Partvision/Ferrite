@@ -295,14 +295,16 @@ pub fn pick_folder(owner: Option<HWND>) -> Option<PathBuf> {
 }
 
 fn chromium_bookmarks(text: &str) -> Vec<Entry> {
-    fn walk(node: &serde_json::Value, out: &mut Vec<Entry>) {
+    // Folders keep their own name; the browser's top-level roots (bar, other) don't become folders.
+    fn walk(node: &serde_json::Value, folder: &str, out: &mut Vec<Entry>) {
         if node["type"] == "url" {
             if let Some(url) = node["url"].as_str().filter(|url| worth_keeping(url)) {
-                out.push(Entry { url: url.to_string(), title: node["name"].as_str().unwrap_or("").to_string() });
+                out.push(Entry { folder: folder.to_string(), ..Entry::new(url, node["name"].as_str().unwrap_or("")) });
             }
         }
         for child in node["children"].as_array().into_iter().flatten() {
-            walk(child, out);
+            let inner = if child["type"] == "folder" { child["name"].as_str().unwrap_or(folder) } else { folder };
+            walk(child, inner, out);
         }
     }
     let mut out = Vec::new();
@@ -310,7 +312,7 @@ fn chromium_bookmarks(text: &str) -> Vec<Entry> {
         && let Some(roots) = document["roots"].as_object()
     {
         for root in roots.values() {
-            walk(root, &mut out);
+            walk(root, "", &mut out);
         }
     }
     out
@@ -356,7 +358,7 @@ fn read_firefox(source: &Source, scratch: &Path) -> Result<Imported, String> {
     let sql = "SELECT p.url, b.title, 0, 0 FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id WHERE b.type = 1";
     database.rows(sql, |url, title, _, _| {
         if let Some(url) = url.filter(|url| worth_keeping(url)) {
-            imported.bookmarks.push(Entry { url, title: title.unwrap_or_default() });
+            imported.bookmarks.push(Entry::new(url, title.unwrap_or_default()));
         }
     })?;
     Ok(imported)
@@ -424,6 +426,7 @@ mod tests {
         let scratch = profile.join("scratch");
         let imported = read(&source, &scratch).unwrap();
         assert_eq!(imported.bookmarks.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Site", "Deep"]);
+        assert_eq!(imported.bookmarks.iter().map(|b| b.folder.as_str()).collect::<Vec<_>>(), ["", "F"], "folders come along");
         assert_eq!(imported.visits, [Visit { url: "https://site.example/".into(), title: "Site".into(), last: 1_700_000_000, count: 4 }]);
         assert!(!scratch.exists());
         fs::remove_dir_all(profile).unwrap();
@@ -458,7 +461,7 @@ mod tests {
         let imported = read(&source, &profile.join("scratch")).unwrap();
         assert_eq!(imported.visits.len(), 1);
         assert_eq!((imported.visits[0].last, imported.visits[0].count), (1_700_000_000, 3));
-        assert_eq!(imported.bookmarks, [Entry { url: "https://fox.example/".into(), title: "Fox mark".into() }]);
+        assert_eq!(imported.bookmarks, [Entry::new("https://fox.example/", "Fox mark")]);
         fs::remove_dir_all(profile).unwrap();
     }
 
@@ -532,8 +535,8 @@ mod tests {
         assert_eq!(newest_profile(&root, "History"), Some(root.join("Profile 1")));
         fs::remove_dir_all(root).unwrap();
 
-        let mut mine = vec![Entry { url: "https://a.example/".into(), title: "A".into() }];
-        let incoming = vec![mine[0].clone(), Entry { url: "https://b.example/".into(), title: "B".into() }];
+        let mut mine = vec![Entry::new("https://a.example/", "A")];
+        let incoming = vec![mine[0].clone(), Entry::new("https://b.example/", "B")];
         assert_eq!(merge_bookmarks(&mut mine, incoming), 1);
         assert_eq!(mine.len(), 2);
     }

@@ -6,8 +6,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    Browser, Icon, Msg, PassState, apply_theme, history, importer, install, paint_icon,
-    settings::{ACCENTS, BASES, HISTORY_CHOICES, Palette, SEARCH_ENGINES, Settings, palette},
+    Browser, Icon, Msg, PassState, apply_theme, history, importer, install,
+    modules::{LAYOUTS, Layout as ToolLayout, MODULES, Module, layout_switch},
+    paint_icon,
+    settings::{ACCENTS, BASES, DENSITIES, HISTORY_CHOICES, Palette, SEARCH_ENGINES, Settings, WIDGETS, palette, tool_name},
     update,
 };
 
@@ -59,6 +61,11 @@ struct Actions {
     make_default: bool,
     check_update: bool,
     restart_update: bool,
+    choose_wallpaper: bool,
+    remove_wallpaper: bool,
+    export_theme: bool,
+    import_theme: bool,
+    layout: Option<ToolLayout>,
     import_file: bool,
     scan: bool,
     pick_folder: bool,
@@ -279,7 +286,7 @@ fn engine_tile(ui: &mut Ui, width: f32, index: usize, selected: bool) -> Respons
 }
 
 impl Browser {
-    fn appearance_section(&self, ui: &mut Ui, chosen: &mut Settings) {
+    fn appearance_section(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
         card(ui, "Theme", |ui| {
             let accent = palette().accent;
             grid(ui, BASES.len(), 118.0, 10.0, |ui, index, width| {
@@ -301,6 +308,17 @@ impl Browser {
                 ui.color_edit_button_srgb(&mut chosen.accent).on_hover_text("Custom accent color");
                 hint(ui, "Custom");
             });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let mut gradient = chosen.gradient.is_some();
+                if ui.checkbox(&mut gradient, "Blend it into a second color").changed() {
+                    chosen.gradient = gradient.then_some(chosen.gradient.unwrap_or([139, 92, 246]));
+                }
+                if let Some(color) = chosen.gradient.as_mut() {
+                    ui.color_edit_button_srgb(color).on_hover_text("Gradient end color");
+                }
+            });
+            hint(ui, "The gradient shows on the start page, the logo and the marks under open tools.");
         });
         card(ui, "Tab layout", |ui| {
             grid(ui, 2, 170.0, 10.0, |ui, index, width| {
@@ -310,6 +328,92 @@ impl Browser {
                     chosen.side_tabs = side;
                 }
             });
+        });
+        card(ui, "Toolbar and shape", |ui| {
+            hint(ui, "Density");
+            ui.horizontal(|ui| {
+                for (index, (name, _)) in DENSITIES.iter().enumerate() {
+                    ui.selectable_value(&mut chosen.density, index as u8, *name);
+                }
+            });
+            ui.add_space(8.0);
+            ui.add(egui::Slider::new(&mut chosen.radius, 0..=16).text("Corner roundness"));
+            ui.add_space(10.0);
+            hint(ui, "Toolbar buttons. Untick to hide one; Up and Down change the order.");
+            let mut swap = None;
+            let count = chosen.toolbar.len();
+            for index in 0..count {
+                let (tool, mut shown) = chosen.toolbar[index];
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut shown, tool_name(tool)).changed() {
+                        chosen.toolbar[index].1 = shown;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let down = ui.add_enabled(index + 1 < count, egui::Button::new("Down").small());
+                        down.widget_info(|| WidgetInfo::labeled(Role::Button, index + 1 < count, format!("Move {} down", tool_name(tool))));
+                        if down.clicked() {
+                            swap = Some((index, index + 1));
+                        }
+                        let up = ui.add_enabled(index > 0, egui::Button::new("Up").small());
+                        up.widget_info(|| WidgetInfo::labeled(Role::Button, index > 0, format!("Move {} up", tool_name(tool))));
+                        if up.clicked() {
+                            swap = Some((index, index - 1));
+                        }
+                    });
+                });
+            }
+            if let Some((a, b)) = swap {
+                chosen.toolbar.swap(a, b);
+            }
+        });
+        card(ui, "Tools and panels", |ui| {
+            hint(ui, "Choose how each tool opens. Floating panels can be dragged by their title and resized from their edges.");
+            ui.add_space(6.0);
+            for module in MODULES {
+                ui.horizontal(|ui| {
+                    ui.add_sized([110.0, 22.0], egui::Label::new(RichText::new(module.title()).color(palette().text)));
+                    for (layout, _, name) in LAYOUTS {
+                        let option = ui.selectable_label(chosen.layouts[module.index()] == layout, name);
+                        option.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen.layouts[module.index()] == layout, format!("{}: {name}", module.title())));
+                        if option.clicked() {
+                            chosen.layouts[module.index()] = layout;
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.add(egui::Slider::new(&mut chosen.panel_opacity, 50..=100).suffix("%").text("Floating panel solidity"));
+            ui.checkbox(&mut chosen.panel_blur, "Blur what's behind floating panels");
+        });
+        card(ui, "New tab page", |ui| {
+            hint(ui, "Show on the new tab page");
+            ui.horizontal_wrapped(|ui| {
+                for (bit, (_, name)) in WIDGETS.iter().enumerate() {
+                    let mut on = chosen.widgets & (1 << bit) != 0;
+                    if ui.checkbox(&mut on, *name).changed() {
+                        chosen.widgets ^= 1 << bit;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                actions.choose_wallpaper = ui.button(if self.settings.wallpaper { "Change wallpaper" } else { "Choose a wallpaper" }).clicked();
+                if self.settings.wallpaper {
+                    actions.remove_wallpaper = ui.button("Remove wallpaper").clicked();
+                }
+            });
+            hint(ui, "A PNG, JPEG, WebP or GIF picture up to 15 MB. Ferrite keeps its own copy on this PC.");
+        });
+        card(ui, "Theme files", |ui| {
+            hint(ui, "Save your look to a file, or load one someone shared. Only the look travels: privacy and search choices stay yours.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                actions.export_theme = ui.button("Export theme").clicked();
+                actions.import_theme = ui.button("Import theme").clicked();
+            });
+            if let Some(status) = &self.look_status {
+                hint(ui, status);
+            }
         });
     }
 
@@ -471,6 +575,39 @@ impl Browser {
         });
     }
 
+    /// Makes new choices take effect everywhere: the look, the ad blocker and any open tool.
+    pub(crate) fn commit_settings(&mut self, chosen: Settings, ctx: &egui::Context) {
+        if chosen == self.settings {
+            return;
+        }
+        let old = self.settings;
+        let look = |s: &Settings| (s.base, s.accent, s.gradient, s.radius, s.widgets, s.wallpaper, s.search);
+        self.settings = chosen;
+        self.settings_dirty = true;
+        chosen.apply();
+        apply_theme(ctx);
+        if chosen.ad_blocker != old.ad_blocker {
+            self.ad_blocker.set(chosen.ad_blocker);
+            if chosen.ad_blocker {
+                self.load_filters();
+            } else {
+                *self.filters.borrow_mut() = None;
+                self.filters_started = false;
+            }
+            self.sync_ublock();
+        }
+        if look(&chosen) != look(&old) {
+            self.reload_start_pages();
+        }
+        // A tool moved to full page can't stay in a panel.
+        if let Some(module) = self.open_module.filter(|m| self.layout_of(*m) == crate::modules::Layout::Page) {
+            self.open_module = None;
+            if self.page.is_none() {
+                self.open_page(module);
+            }
+        }
+    }
+
     pub(crate) fn check_for_updates(&mut self, forced: bool) {
         if self.update_allowed && self.update_status != update::Status::Checking {
             self.update_status = update::Status::Checking;
@@ -576,12 +713,15 @@ impl Browser {
                     ui.add_space(22.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).size(24.0).strong().color(p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions.done = ui.button("Done").clicked());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            actions.done = ui.button("Done").clicked();
+                            actions.layout = layout_switch(ui, Module::Settings, crate::modules::Layout::Page);
+                        });
                     });
                     hint(ui, subtitle);
                     ui.add_space(18.0);
                     match self.settings_tab {
-                        SettingsTab::Appearance => self.appearance_section(ui, &mut chosen),
+                        SettingsTab::Appearance => self.appearance_section(ui, &mut chosen, &mut actions),
                         SettingsTab::Search => self.search_section(ui, &mut chosen),
                         SettingsTab::Privacy => self.privacy_section(ui, &mut chosen, &mut actions),
                         SettingsTab::Speed => self.speed_section(ui, &mut chosen),
@@ -612,22 +752,30 @@ impl Browser {
             self.update_restart = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if chosen != self.settings {
-            let blocker_changed = chosen.ad_blocker != self.settings.ad_blocker;
-            self.settings = chosen;
-            self.settings_dirty = true;
-            chosen.apply();
-            apply_theme(ui.ctx());
-            if blocker_changed {
-                self.ad_blocker.set(chosen.ad_blocker);
-                if chosen.ad_blocker {
-                    self.load_filters();
-                } else {
-                    *self.filters.borrow_mut() = None;
-                    self.filters_started = false;
-                }
-                self.sync_ublock();
-            }
+        self.commit_settings(chosen, ui.ctx());
+        if actions.choose_wallpaper {
+            self.look_status = self.choose_wallpaper().err().map(|e| format!("That didn't work: {e}."));
+        }
+        if actions.remove_wallpaper {
+            self.remove_wallpaper();
+        }
+        if actions.export_theme {
+            self.look_status = match self.export_theme() {
+                Ok(true) => Some("Theme saved.".into()),
+                Ok(false) => self.look_status.take(),
+                Err(e) => Some(format!("That didn't work: {e}.")),
+            };
+        }
+        if actions.import_theme {
+            self.look_status = match self.import_theme() {
+                Ok(true) => Some("Theme applied.".into()),
+                Ok(false) => self.look_status.take(),
+                Err(e) => Some(format!("That didn't work: {e}.")),
+            };
+        }
+        if let Some(layout) = actions.layout {
+            self.set_layout(Module::Settings, layout);
+            return;
         }
         if actions.clean_now {
             self.clean_history();

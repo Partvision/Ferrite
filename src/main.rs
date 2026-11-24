@@ -3,6 +3,7 @@
 mod adblock;
 mod bookmarks_page;
 mod changelog;
+mod dialogs;
 mod downloads;
 mod groups;
 mod history;
@@ -11,6 +12,7 @@ mod importer;
 mod install;
 mod instance;
 mod logo;
+mod modules;
 mod password_import;
 mod passwords;
 mod saved;
@@ -35,6 +37,7 @@ use eframe::egui::{
 };
 use downloads::{Download, State as DownloadState};
 use history::{History, Suggestion};
+use modules::Module;
 use passwords::{PROTON_PASS, UBLOCK_LITE};
 use saved::Entry;
 use settings::{Settings, palette, search_engine};
@@ -79,7 +82,7 @@ use windows::{
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB},
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{
-                GetForegroundWindow, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                GetForegroundWindow, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
                 SystemParametersInfoW,
             },
         },
@@ -100,7 +103,10 @@ const HOME: &str = "https://ferrite-home.localhost/";
 const START_PAGE: &str = include_str!("start.html");
 const WHATS_NEW: &str = "https://ferrite-home.localhost/whats-new";
 // Any secure form target, because search engines may redirect to a regional or consent page.
-const HOME_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action https:";
+// Only Ferrite's own clock script and its own pictures (site icons, the wallpaper) may load.
+const HOME_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'; form-action https:";
+const CLOCK_SCRIPT: &str = "const t=document.getElementById('time'),g=document.getElementById('greeting');function tick(){const d=new Date(),h=d.getHours();t.textContent=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});g.textContent=h<5?'Good night':h<12?'Good morning':h<18?'Good afternoon':'Good evening'}tick();setInterval(tick,10000);";
+const MAX_WALLPAPER: u64 = 15 * 1024 * 1024;
 const PRELOAD_SCRIPT: &str = include_str!("preload.js");
 const SLEEP_AFTER: Duration = Duration::from_secs(60);
 // Replaces wry's default flags, which would turn the engine's SmartScreen protection off.
@@ -155,6 +161,8 @@ fn main() -> eframe::Result {
         .with_decorations(false)
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([640.0, 360.0])
+        // Picks a graphics setup that also suits the see-through floating panel; every pixel here is still painted solid.
+        .with_transparent(true)
         .with_icon(std::sync::Arc::new(egui::IconData { rgba: logo::logo_rgba(64), width: 64, height: 64 }));
     if shot_path.is_some() {
         viewport = viewport
@@ -237,6 +245,7 @@ fn accelerator(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Command> 
         (k, false) if k == 'H' as u32 => Some(Command::History),
         (k, false) if k == 'J' as u32 => Some(Command::Downloads),
         (k, true) if k == 'O' as u32 => Some(Command::Bookmarks),
+        (k, true) if k == 'G' as u32 => Some(Command::Groups),
         _ => None,
     }
 }
@@ -258,15 +267,7 @@ enum Command {
     History,
     Downloads,
     Bookmarks,
-}
-
-/// The app's own pages, drawn in place of the web page.
-#[derive(Clone, Copy, PartialEq)]
-enum ShellPage {
-    Settings,
-    History,
-    Downloads,
-    Bookmarks,
+    Groups,
 }
 
 #[derive(Clone, Copy)]
@@ -304,6 +305,7 @@ enum Msg {
     SourcesFound(Vec<importer::Source>),
     Update(update::Status),
     Icon(String, egui::TextureHandle),
+    ExtensionsChanged,
 }
 
 /// Converted logins waiting for Proton Pass's import screen to be ready.
@@ -415,7 +417,7 @@ struct Browser {
     calm_intro: bool,
     settings: Settings,
     settings_dirty: bool,
-    page: Option<ShellPage>,
+    page: Option<Module>,
     history: History,
     history_can_save: bool,
     history_dirty: bool,
@@ -461,6 +463,17 @@ struct Browser {
     bookmark_query: String,
     bookmark_selected: HashSet<String>,
     bookmark_undo: Vec<(usize, Entry)>,
+    new_folder: String,
+    /// The tool shown as a floating panel or sidebar; full pages use `page`.
+    open_module: Option<Module>,
+    module_query: String,
+    /// Whether the floating panel window has been styled, and with blur or not.
+    panel_styled: Option<bool>,
+    panel_anchor: Option<Pos2>,
+    extension_rows: Rc<RefCell<Vec<modules::ExtensionRow>>>,
+    look_status: Option<String>,
+    panel_frames: u8,
+    screen_reader: bool,
 }
 
 impl Browser {
@@ -584,6 +597,22 @@ impl Browser {
             bookmark_query: String::new(),
             bookmark_selected: HashSet::new(),
             bookmark_undo: Vec::new(),
+            new_folder: String::new(),
+            open_module: None,
+            module_query: String::new(),
+            panel_styled: None,
+            panel_anchor: None,
+            extension_rows: Rc::new(RefCell::new(Vec::new())),
+            look_status: None,
+            panel_frames: 0,
+            screen_reader: screen_reader_running(),
+        }
+    }
+
+    /// Reloads open start and What's new pages, so a new look or widget shows at once.
+    fn reload_start_pages(&self) {
+        for view in self.tabs.iter().filter(|t| t.url.starts_with(HOME)).filter_map(|t| t.view.as_ref()) {
+            let _ = view.reload();
         }
     }
 
@@ -608,9 +637,50 @@ impl Browser {
             return;
         }
         changelog::mark_seen(&self.data);
-        for view in self.tabs.iter().filter(|t| t.url == HOME).filter_map(|t| t.view.as_ref()) {
-            let _ = view.reload();
+        self.reload_start_pages();
+    }
+
+    /// Copies a picture the person chose as the new tab background, after checking it is one.
+    fn choose_wallpaper(&mut self) -> Result<(), String> {
+        let Some(path) = dialogs::open(self.hwnd, "Choose a new tab wallpaper", ("Pictures", "*.png;*.jpg;*.jpeg;*.webp;*.gif")) else { return Ok(()) };
+        let size = fs::metadata(&path).map_err(|_| "the picture could not be opened".to_string())?.len();
+        if size > MAX_WALLPAPER {
+            return Err("that picture is larger than 15 MB".into());
         }
+        let bytes = fs::read(&path).map_err(|_| "the picture could not be read".to_string())?;
+        picture_type(&bytes).ok_or("that file isn't a PNG, JPEG, WebP or GIF picture")?;
+        saved::write_text(&self.data.join("Wallpaper.img"), &bytes).map_err(|e| e.to_string())?;
+        let mut chosen = self.settings;
+        chosen.wallpaper = true;
+        let ctx = self.bus.ctx.clone();
+        self.commit_settings(chosen, &ctx);
+        self.reload_start_pages();
+        Ok(())
+    }
+
+    fn remove_wallpaper(&mut self) {
+        let _ = fs::remove_file(self.data.join("Wallpaper.img"));
+        let mut chosen = self.settings;
+        chosen.wallpaper = false;
+        let ctx = self.bus.ctx.clone();
+        self.commit_settings(chosen, &ctx);
+    }
+
+    fn export_theme(&self) -> Result<bool, String> {
+        let Some(path) = dialogs::save(self.hwnd, "Export theme", ("Ferrite theme", "*.json"), "Ferrite theme.json", "json") else { return Ok(false) };
+        fs::write(path, self.settings.export_theme()).map(|()| true).map_err(|_| "the theme file could not be saved".into())
+    }
+
+    fn import_theme(&mut self) -> Result<bool, String> {
+        let Some(path) = dialogs::open(self.hwnd, "Import theme", ("Ferrite theme", "*.json")) else { return Ok(false) };
+        if fs::metadata(&path).map_or(true, |m| m.len() > 64 * 1024) {
+            return Err("that file is too large to be a theme".into());
+        }
+        let text = fs::read_to_string(&path).map_err(|_| "the theme file could not be read".to_string())?;
+        let chosen = self.settings.import_theme(&text)?;
+        let ctx = self.bus.ctx.clone();
+        self.commit_settings(chosen, &ctx);
+        Ok(true)
     }
 
     fn view(&self) -> Option<&WebView> {
@@ -704,7 +774,7 @@ impl Browser {
             return;
         }
         let tabs: Vec<(Entry, Option<u64>)> =
-            self.tabs.iter().map(|t| (Entry { url: t.url.clone(), title: t.title.clone() }, t.group)).collect();
+            self.tabs.iter().map(|t| (Entry::new(t.url.clone(), t.title.clone()), t.group)).collect();
         if let Err(e) = saved::write_session(&self.data.join("Session.txt"), self.active, &tabs, &self.groups) {
             eprintln!("could not save the open tabs: {e}");
         }
@@ -913,7 +983,7 @@ impl Browser {
         let Ok(mut list) = saved::read(&path) else { return };
         match list.iter().position(|e| e.url == tab.url) {
             Some(index) => drop(list.remove(index)),
-            None => list.push(Entry { url: tab.url.clone(), title: tab.title.clone() }),
+            None => list.push(Entry::new(tab.url.clone(), tab.title.clone())),
         }
         if saved::write(&path, &list).is_ok() {
             self.bookmarks = list;
@@ -1178,7 +1248,7 @@ impl Browser {
         let closed = self.tabs.remove(index);
         self.prune_groups();
         if !closed.url.starts_with(HOME) {
-            self.closed.push(Entry { url: closed.url, title: closed.title });
+            self.closed.push(Entry::new(closed.url, closed.title));
             if self.closed.len() > 25 {
                 self.closed.remove(0);
             }
@@ -1302,23 +1372,27 @@ impl Browser {
         }
     }
 
-    fn open_page(&mut self, page: ShellPage) {
+    fn open_page(&mut self, page: Module) {
         self.close_panel();
         self.leave_fullscreen();
         self.save_settings();
         self.suggestions.clear();
         self.confirm_clear = false;
         match page {
-            ShellPage::Settings => {
+            Module::Settings => {
                 self.sources_scanned = false;
                 self.is_default = install::is_default();
             }
-            ShellPage::History => self.history_view_stale = true,
-            ShellPage::Downloads => {}
-            ShellPage::Bookmarks => {
+            Module::History => self.history_view_stale = true,
+            Module::Downloads | Module::Groups => {}
+            Module::Bookmarks => {
                 self.bookmark_selected.clear();
                 self.bookmark_undo.clear();
             }
+            Module::Extensions => self.refresh_extensions(),
+        }
+        if self.open_module == Some(page) {
+            self.open_module = None;
         }
         self.page = Some(page);
         if let Some(view) = self.view() {
@@ -1326,7 +1400,7 @@ impl Browser {
         }
     }
 
-    fn toggle_page(&mut self, page: ShellPage) {
+    fn toggle_page(&mut self, page: Module) {
         if self.page == Some(page) {
             self.close_page();
         } else {
@@ -1528,10 +1602,11 @@ impl Browser {
                 }
             }
             Command::Bookmark => self.toggle_bookmark(),
-            Command::Settings => self.toggle_page(ShellPage::Settings),
-            Command::History => self.toggle_page(ShellPage::History),
-            Command::Downloads => self.toggle_page(ShellPage::Downloads),
-            Command::Bookmarks => self.toggle_page(ShellPage::Bookmarks),
+            Command::Settings => self.toggle_module(Module::Settings),
+            Command::History => self.toggle_module(Module::History),
+            Command::Downloads => self.toggle_module(Module::Downloads),
+            Command::Bookmarks => self.toggle_module(Module::Bookmarks),
+            Command::Groups => self.toggle_module(Module::Groups),
         }
     }
 
@@ -1697,6 +1772,10 @@ impl Browser {
                     self.import_status = Some(status);
                 }
                 Msg::Update(status) => self.update_status = status,
+                Msg::ExtensionsChanged => {
+                    self.refresh_extensions();
+                    self.check_for_pass();
+                }
                 Msg::Crashed(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         // A page that keeps crashing stays on the engine's error page instead of looping.
@@ -1725,6 +1804,7 @@ impl Browser {
             (Modifiers::COMMAND, Key::H, Command::History),
             (Modifiers::COMMAND, Key::J, Command::Downloads),
             (Modifiers::COMMAND | Modifiers::SHIFT, Key::O, Command::Bookmarks),
+            (Modifiers::COMMAND | Modifiers::SHIFT, Key::G, Command::Groups),
             (Modifiers::COMMAND, Key::R, Command::Reload),
             (Modifiers::NONE, Key::F5, Command::Reload),
             (Modifiers::ALT, Key::ArrowLeft, Command::Back),
@@ -1750,8 +1830,14 @@ impl Browser {
         let painter = ui.painter();
         let y = full.center().y + if self.settings.side_tabs { 0.0 } else { 3.0 };
         let mark = pos2(full.left() + 18.0, y);
-        let diamond = [vec2(0.0, -7.0), vec2(7.0, 0.0), vec2(0.0, 7.0), vec2(-7.0, 0.0)].map(|v| mark + v);
-        painter.add(egui::Shape::convex_polygon(diamond.to_vec(), if focused { palette().accent } else { palette().disabled }, Stroke::NONE));
+        let (top, bottom) = if focused { (palette().accent, palette().accent2) } else { (palette().disabled, palette().disabled) };
+        let mut diamond = egui::Mesh::default();
+        for (offset, color) in [(vec2(0.0, -7.0), top), (vec2(7.0, 0.0), top.lerp_to_gamma(bottom, 0.5)), (vec2(0.0, 7.0), bottom), (vec2(-7.0, 0.0), top.lerp_to_gamma(bottom, 0.5))] {
+            diamond.colored_vertex(mark + offset, color);
+        }
+        diamond.add_triangle(0, 1, 2);
+        diamond.add_triangle(0, 2, 3);
+        painter.add(diamond);
         let name = painter.text(
             pos2(full.left() + 32.0, y),
             egui::Align2::LEFT_CENTER,
@@ -1799,31 +1885,6 @@ impl Browser {
         }
     }
 
-    // The page covers the window's edges, so the frame keeps a thin strip for resizing.
-    fn resize_edges(&self, ctx: &egui::Context) {
-        let (maximized, pointer, pressed) = ctx.input(|i| {
-            (i.viewport().maximized.unwrap_or(false), i.pointer.hover_pos(), i.pointer.primary_pressed())
-        });
-        let Some(p) = pointer.filter(|_| !maximized) else { return };
-        let r = ctx.content_rect();
-        let (w, e) = (p.x <= r.left() + RESIZE_EDGE, p.x >= r.right() - RESIZE_EDGE);
-        let (n, s) = (p.y <= r.top() + RESIZE_EDGE, p.y >= r.bottom() - RESIZE_EDGE);
-        let (direction, cursor) = match (w, e, n, s) {
-            (true, _, true, _) => (ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
-            (_, true, true, _) => (ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
-            (true, _, _, true) => (ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
-            (_, true, _, true) => (ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
-            (true, ..) => (ResizeDirection::West, CursorIcon::ResizeHorizontal),
-            (_, true, ..) => (ResizeDirection::East, CursorIcon::ResizeHorizontal),
-            (_, _, true, _) => (ResizeDirection::North, CursorIcon::ResizeVertical),
-            (_, _, _, true) => (ResizeDirection::South, CursorIcon::ResizeVertical),
-            _ => return,
-        };
-        ctx.set_cursor_icon(cursor);
-        if pressed {
-            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
-        }
-    }
 
     fn password_banner(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
@@ -1894,7 +1955,7 @@ impl Browser {
             self.delete_bookmarks(&HashSet::from([url]));
         }
         if show_all {
-            self.open_page(ShellPage::Bookmarks);
+            self.toggle_module(Module::Bookmarks);
         }
         if let Some(url) = new_tab.filter(|url| allowed(url)) {
             self.open_tab(frame, &url);
@@ -1982,16 +2043,16 @@ impl Browser {
             for index in 0..self.tabs.len() {
                 let group = self.tabs[index].group;
                 if let Some(id) = group.filter(|_| group != previous) {
-                    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0 * settings::density()), Sense::hover());
                     group_action = self.group_chip(ui, rect, id, true).map(|action| (id, action)).or(group_action);
                 }
                 previous = group;
                 if !self.tab_shown(index) {
                     continue;
                 }
-                let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0 * settings::density()), Sense::hover());
                 let rect = if group.is_some() { rect.with_min_x(rect.left() + 10.0) } else { rect };
-                let (selected, closed, action) = self.paint_tab(ui, index, rect, CornerRadius::same(7), true);
+                let (selected, closed, action) = self.paint_tab(ui, index, rect, CornerRadius::same(settings::radius().min(12)), true);
                 select = if selected { Some(index) } else { select };
                 close = if closed { Some(index) } else { close };
                 tab_action = action.map(|action| (index, action)).or(tab_action);
@@ -2025,11 +2086,12 @@ impl Browser {
         let p = palette();
         let mut column = page_column(ui, 760.0);
         let ui = &mut column;
-        let (mut done, mut clear, mut open, mut remove) = (false, false, None, None);
+        let (mut done, mut clear, mut open, mut remove, mut layout) = (false, false, None, None, None);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("History").size(24.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 done = ui.button("Done").clicked();
+                layout = modules::layout_switch(ui, Module::History, modules::Layout::Page);
                 let label = if self.confirm_clear { "Click again to clear everything" } else { "Clear all history" };
                 clear = ui.add_enabled(!self.history.visits.is_empty(), egui::Button::new(label)).clicked();
             });
@@ -2107,7 +2169,9 @@ impl Browser {
                 self.confirm_clear = true;
             }
         }
-        if done {
+        if let Some(layout) = layout {
+            self.set_layout(Module::History, layout);
+        } else if done {
             self.close_page();
         }
     }
@@ -2116,12 +2180,13 @@ impl Browser {
         let p = palette();
         let mut column = page_column(ui, 760.0);
         let ui = &mut column;
-        let (mut done, mut clear, mut action) = (false, false, None);
+        let (mut done, mut clear, mut action, mut layout) = (false, false, None, None);
         let any_finished = self.downloads.borrow().iter().any(|d| !d.active());
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Downloads").size(24.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 done = ui.button("Done").clicked();
+                layout = modules::layout_switch(ui, Module::Downloads, modules::Layout::Page);
                 clear = ui.add_enabled(any_finished, egui::Button::new("Clear finished")).clicked();
             });
         });
@@ -2142,7 +2207,9 @@ impl Browser {
             self.downloads_dirty.set(true);
             self.session_dirty = true;
         }
-        if done {
+        if let Some(layout) = layout {
+            self.set_layout(Module::Downloads, layout);
+        } else if done {
             self.close_page();
         }
     }
@@ -2231,7 +2298,8 @@ impl Browser {
                     let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + width - 2.0, full.bottom()));
                     x += width;
                     let show_close = width > 70.0 || (index == self.active && width > 40.0);
-                    let radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+                    let corner = settings::radius();
+                    let radius = CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 };
                     let (selected, closed, action) = self.paint_tab(ui, index, rect, radius, show_close);
                     select = if selected { Some(index) } else { select };
                     close = if closed { Some(index) } else { close };
@@ -2277,39 +2345,62 @@ impl Browser {
             }
         }
 
-        let gear = Rect::from_center_size(pos2(full.right() - 60.0, full.center().y), Vec2::splat(30.0));
-        if icon_button(ui, gear, Icon::Gear, "Settings (Ctrl+,)", true).clicked() {
-            self.run(Command::Settings, ui.ctx(), frame);
+        // The person's own order and choice of buttons, from Settings.
+        let shown: Vec<settings::Tool> = self.settings.toolbar.iter().filter(|(_, on)| *on).map(|(tool, _)| *tool).collect();
+        let first = full.right() - 10.0 - 34.0 * shown.len() as f32;
+        let mut clicked = None;
+        for (index, tool) in shown.iter().enumerate() {
+            let rect = Rect::from_center_size(pos2(first + 17.0 + 34.0 * index as f32, full.center().y), Vec2::splat(30.0));
+            let (icon, label, module) = match tool {
+                settings::Tool::Bookmarks => (Icon::List, "Bookmarks (Ctrl+Shift+O)", Some(Module::Bookmarks)),
+                settings::Tool::History => (Icon::Clock, "History (Ctrl+H)", Some(Module::History)),
+                settings::Tool::Downloads => (Icon::Download, "Downloads (Ctrl+J)", Some(Module::Downloads)),
+                settings::Tool::Groups => (Icon::Groups, "Tab groups (Ctrl+Shift+G)", Some(Module::Groups)),
+                settings::Tool::Extensions => (Icon::Puzzle, "Extensions", Some(Module::Extensions)),
+                settings::Tool::Settings => (Icon::Gear, "Settings (Ctrl+,)", Some(Module::Settings)),
+                settings::Tool::Passwords => (Icon::Key, "Passwords, Proton Pass (Ctrl+Shift+X)", None),
+            };
+            if icon_button(ui, rect, icon, label, true).clicked() {
+                clicked = Some(*tool);
+            }
+            if module.is_some_and(|m| self.open_module == Some(m) || self.page == Some(m)) {
+                let y = rect.bottom() - 1.0;
+                gradient_line(ui.painter(), pos2(rect.left() + 8.0, y), pos2(rect.right() - 8.0, y), 2.0);
+            }
+            match tool {
+                settings::Tool::Downloads => {
+                    let running: Vec<f32> = self.downloads.borrow().iter().filter(|d| d.state == DownloadState::Running).map(|d| d.progress().unwrap_or(0.1)).collect();
+                    if !running.is_empty() {
+                        let share = running.iter().sum::<f32>() / running.len() as f32;
+                        let (left, y) = (rect.left() + 6.0, rect.bottom() - 3.0);
+                        ui.painter().line_segment([pos2(left, y), pos2(left + 18.0, y)], Stroke::new(2.0, palette().hover));
+                        ui.painter().line_segment([pos2(left, y), pos2(left + 18.0 * share.max(0.08), y)], Stroke::new(2.0, palette().accent));
+                    }
+                }
+                settings::Tool::Passwords if matches!(self.pass, PassState::Ready) => {
+                    ui.painter().circle_filled(rect.right_top() + vec2(-7.0, 7.0), 3.0, palette().accent);
+                }
+                _ => {}
+            }
         }
-        let button_at = |offset: f32| Rect::from_center_size(pos2(full.right() - offset, full.center().y), Vec2::splat(30.0));
-        if icon_button(ui, button_at(128.0), Icon::Clock, "History (Ctrl+H)", true).clicked() {
-            self.run(Command::History, ui.ctx(), frame);
-        }
-        let arrow = button_at(94.0);
-        if icon_button(ui, arrow, Icon::Download, "Downloads (Ctrl+J)", true).clicked() {
-            self.run(Command::Downloads, ui.ctx(), frame);
-        }
-        let running: Vec<f32> = self.downloads.borrow().iter().filter(|d| d.state == DownloadState::Running).map(|d| d.progress().unwrap_or(0.1)).collect();
-        if !running.is_empty() {
-            let share = running.iter().sum::<f32>() / running.len() as f32;
-            let (left, y) = (arrow.left() + 6.0, arrow.bottom() - 3.0);
-            ui.painter().line_segment([pos2(left, y), pos2(left + 18.0, y)], Stroke::new(2.0, palette().hover));
-            ui.painter().line_segment([pos2(left, y), pos2(left + 18.0 * share.max(0.08), y)], Stroke::new(2.0, palette().accent));
-        }
-        let key = Rect::from_center_size(pos2(full.right() - 26.0, full.center().y), Vec2::splat(30.0));
-        if icon_button(ui, key, Icon::Key, "Passwords, Proton Pass (Ctrl+Shift+X)", true).clicked() {
-            self.toggle_passwords(ui.ctx(), frame);
-        }
-        if matches!(self.pass, PassState::Ready) {
-            ui.painter().circle_filled(key.right_top() + vec2(-7.0, 7.0), 3.0, palette().accent);
+        match clicked {
+            Some(settings::Tool::Passwords) => self.toggle_passwords(ui.ctx(), frame),
+            Some(settings::Tool::Bookmarks) => self.toggle_module(Module::Bookmarks),
+            Some(settings::Tool::History) => self.toggle_module(Module::History),
+            Some(settings::Tool::Downloads) => self.toggle_module(Module::Downloads),
+            Some(settings::Tool::Groups) => self.toggle_module(Module::Groups),
+            Some(settings::Tool::Extensions) => self.toggle_module(Module::Extensions),
+            Some(settings::Tool::Settings) => self.toggle_module(Module::Settings),
+            None => {}
         }
         let field = Rect::from_min_max(
             pos2(full.left() + 142.0, full.top() + 6.0),
-            pos2(full.right() - 150.0, full.bottom() - 6.0),
+            pos2((first - 6.0).max(full.left() + 260.0), full.bottom() - 6.0),
         );
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
         let border = if self.editing && window_focused { palette().accent } else { palette().hover };
-        ui.painter().rect(field, 15, palette().field, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        let field_radius = (f32::from(settings::radius()) * 1.9).min(field.height() / 2.0) as u8;
+        ui.painter().rect(field, field_radius, palette().field, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
         let mut text_left = field.left() + 14.0;
         if is_http && !self.editing {
@@ -2470,8 +2561,9 @@ impl Browser {
 
     fn bars(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let side_tabs = self.settings.side_tabs;
+        let density = settings::density();
         egui::Panel::top("title_bar")
-            .exact_size(if side_tabs { 44.0 } else { 40.0 })
+            .exact_size((if side_tabs { 44.0 } else { 40.0 }) * density)
             .show_separator_line(side_tabs)
             .frame(egui::Frame::new().fill(palette().bg))
             .show(ui, |ui| self.title_bar(ui, frame));
@@ -2482,7 +2574,7 @@ impl Browser {
                 .show(ui, |ui| self.tab_list(ui, frame));
         } else {
             egui::Panel::top("toolbar")
-                .exact_size(44.0)
+                .exact_size(44.0 * density)
                 .frame(egui::Frame::new().fill(palette().bar))
                 .show(ui, |ui| self.toolbar(ui, frame));
         }
@@ -2498,7 +2590,7 @@ impl Browser {
         }
         if !self.bookmarks.is_empty() {
             egui::Panel::top("bookmarks")
-                .exact_size(30.0)
+                .exact_size(30.0 * density)
                 .frame(egui::Frame::new().fill(palette().bar).inner_margin(egui::Margin::symmetric(10, 0)))
                 .show(ui, |ui| self.bookmark_bar(ui, frame));
         }
@@ -2523,6 +2615,7 @@ impl Browser {
                 .frame(egui::Frame::new().fill(palette().field).inner_margin(egui::Margin::symmetric(14, 0)))
                 .show(ui, |ui| self.password_banner(ui));
         }
+        self.docked_panel(ui, frame);
     }
 
     fn play_intro(&mut self, ctx: &egui::Context) {
@@ -2564,8 +2657,9 @@ impl Browser {
 }
 
 impl eframe::App for Browser {
+    // Clear, so the floating panel's window can be see-through; the main window's panels cover all of it.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        palette().bg.to_normalized_gamma_f32()
+        [0.0; 4]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2666,10 +2760,11 @@ impl eframe::App for Browser {
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 match self.page {
-                    Some(ShellPage::Settings) => self.settings_page(ui, frame),
-                    Some(ShellPage::History) => self.history_page(ui),
-                    Some(ShellPage::Downloads) => self.downloads_page(ui),
-                    Some(ShellPage::Bookmarks) => self.bookmarks_page(ui),
+                    Some(Module::Settings) => self.settings_page(ui, frame),
+                    Some(Module::History) => self.history_page(ui),
+                    Some(Module::Downloads) => self.downloads_page(ui),
+                    Some(Module::Bookmarks) => self.bookmarks_page(ui),
+                    Some(module @ (Module::Groups | Module::Extensions)) => self.module_page(ui, module, frame),
                     None => {
                         if let Some(error) = &self.error {
                             ui.centered_and_justified(|ui| ui.colored_label(palette().text, error.as_str()));
@@ -2686,8 +2781,9 @@ impl eframe::App for Browser {
             Rect::from_min_size(page.min, vec2(page.width(), self.page_rect.height().max(page.height())))
         };
         self.place_page(page, ctx.pixels_per_point());
+        self.floating_panel(&ctx, frame);
         if !self.fullscreen {
-            self.resize_edges(&ctx);
+            resize_edges(&ctx);
         }
 
         if let Some(tab) = self.tabs.get(self.active) {
@@ -2700,6 +2796,13 @@ impl eframe::App for Browser {
         self.play_intro(&ctx);
         self.screenshot_step(&ctx);
     }
+}
+
+/// Whether Windows reports a screen reader (Narrator, NVDA and the like) running.
+fn screen_reader_running() -> bool {
+    let mut running = BOOL(0);
+    let asked = unsafe { SystemParametersInfoW(SPI_GETSCREENREADER, 0, Some((&raw mut running).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    asked.is_ok() && running.as_bool()
 }
 
 /// Follows the person's Windows setting for turning animations off.
@@ -2844,7 +2947,27 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.0, p.text);
     visuals.hyperlink_color = p.accent;
     visuals.panel_fill = p.bg;
+    let corner = CornerRadius::same(settings::radius().div_ceil(2));
+    for widget in [&mut visuals.widgets.noninteractive, &mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+        widget.corner_radius = corner;
+    }
+    visuals.window_corner_radius = CornerRadius::same(settings::radius() + 2);
+    visuals.menu_corner_radius = CornerRadius::same(settings::radius());
     ctx.set_visuals(visuals);
+}
+
+/// A line that blends from the accent into the gradient colour.
+fn gradient_line(painter: &egui::Painter, from: Pos2, to: Pos2, width: f32) {
+    let p = palette();
+    let mut mesh = egui::Mesh::default();
+    let normal = (to - from).normalized().rot90() * width / 2.0;
+    for (point, color) in [(from, p.accent), (to, p.accent2)] {
+        mesh.colored_vertex(point - normal, color);
+        mesh.colored_vertex(point + normal, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    painter.add(mesh);
 }
 
 fn page_background() -> (u8, u8, u8, u8) {
@@ -2866,6 +2989,32 @@ fn request_kind(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
         _ => "other",
+    }
+}
+
+/// Borderless windows keep a thin strip at their edges for resizing; works for the panel window too.
+fn resize_edges(ctx: &egui::Context) {
+    let (maximized, pointer, pressed) = ctx.input(|i| {
+        (i.viewport().maximized.unwrap_or(false), i.pointer.hover_pos(), i.pointer.primary_pressed())
+    });
+    let Some(p) = pointer.filter(|_| !maximized) else { return };
+    let r = ctx.content_rect();
+    let (w, e) = (p.x <= r.left() + RESIZE_EDGE, p.x >= r.right() - RESIZE_EDGE);
+    let (n, s) = (p.y <= r.top() + RESIZE_EDGE, p.y >= r.bottom() - RESIZE_EDGE);
+    let (direction, cursor) = match (w, e, n, s) {
+        (true, _, true, _) => (ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
+        (_, true, true, _) => (ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
+        (true, _, _, true) => (ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
+        (_, true, _, true) => (ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+        (true, ..) => (ResizeDirection::West, CursorIcon::ResizeHorizontal),
+        (_, true, ..) => (ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        (_, _, true, _) => (ResizeDirection::North, CursorIcon::ResizeVertical),
+        (_, _, _, true) => (ResizeDirection::South, CursorIcon::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
     }
 }
 
@@ -2938,27 +3087,103 @@ fn swatch(ui: &mut egui::Ui, color: Color32, name: &str, selected: bool) -> egui
     response.on_hover_text(name)
 }
 
-fn home_response(path: &str) -> Response<Cow<'static, [u8]>> {
+/// Text made safe to place in a page, since titles come from websites.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// The kind of picture, read from its first bytes; anything else is refused.
+fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Keeps a widget's part of the start page, or cuts it out.
+fn keep_section(page: &str, key: &str, on: bool) -> String {
+    let (start, end) = (format!("<!--{key}{{-->"), format!("<!--}}{key}-->"));
+    match (page.find(&start), page.find(&end)) {
+        (Some(from), Some(to)) if on => format!("{}{}{}", &page[..from], &page[from + start.len()..to], &page[to + end.len()..]),
+        (Some(from), Some(to)) => format!("{}{}", &page[..from], &page[to + end.len()..]),
+        _ => page.to_string(),
+    }
+}
+
+/// A row of site tiles: the saved icon when there is one, else the site's first letter.
+fn tiles(title: &str, sites: &[(String, String)], icon_folder: &std::path::Path) -> String {
+    if sites.is_empty() {
+        return String::new();
+    }
+    let mut html = format!("<nav class=\"tiles\" aria-label=\"{0}\"><h2>{0}</h2>", escape(title));
+    for (url, name) in sites.iter().filter(|(url, _)| history::worth_keeping(url)) {
+        let host = history::host(url);
+        let icon = match icons::key(url).filter(|key| icon_folder.join(format!("{key}.png")).is_file()) {
+            Some(key) => format!("<img src=\"/icon/{key}.png\" alt=\"\">"),
+            None => escape(&host.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()),
+        };
+        let name = if name.trim().is_empty() { host } else { name.trim() };
+        html.push_str(&format!("<a class=\"tile\" href=\"{}\" title=\"{}\"><span class=\"icon\">{icon}</span><span class=\"name\">{}</span></a>", escape(url), escape(url), escape(name)));
+    }
+    html.push_str("</nav>");
+    html
+}
+
+fn start_page(data: &std::path::Path) -> String {
     let engine = search_engine();
-    let (status, body) = if path == "/" {
-        let page = START_PAGE
-            .replace("/*theme*/", &palette().css())
-            .replace("https://duckduckgo.com/", engine.action)
-            .replace("name=\"q\"", &format!("name=\"{}\"", engine.field))
-            .replace("Search the web", &format!("Search with {}", engine.name));
-        let dot = if changelog::unseen(&data_folder()) { r#"<span class="dot"></span><span class="hidden">, not read yet</span>"# } else { "" };
-        (200, page.replace("<!--dot-->", dot))
-    } else if path == "/whats-new" {
-        changelog::mark_seen(&data_folder());
-        (200, changelog::page(&palette().css()))
-    } else {
-        (404, String::new())
+    let mut page = START_PAGE
+        .replace("/*theme*/", &palette().css())
+        .replace("https://duckduckgo.com/", engine.action)
+        .replace("name=\"q\"", &format!("name=\"{}\"", engine.field))
+        .replace("Search the web", &format!("Search with {}", engine.name));
+    for (key, _) in settings::WIDGETS {
+        page = keep_section(&page, key, settings::widget_on(key));
+    }
+    let dot = if changelog::unseen(data) { r#"<span class="dot"></span><span class="hidden">, not read yet</span>"# } else { "" };
+    page = page.replace("<!--dot-->", dot);
+    let icon_folder = data.join("Icons");
+    if settings::widget_on("topsites") {
+        let mut visits = History::load(&data.join("History.txt")).map(|h| h.visits).unwrap_or_default();
+        visits.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
+        let top: Vec<(String, String)> = visits.into_iter().take(8).map(|v| (v.url, v.title)).collect();
+        page = page.replace("<!--topsites-->", &tiles("Most visited", &top, &icon_folder));
+    }
+    if settings::widget_on("bookmarks") {
+        let marks: Vec<(String, String)> = saved::read(&data.join("Bookmarks.txt")).unwrap_or_default().into_iter().take(8).map(|e| (e.url, e.title)).collect();
+        page = page.replace("<!--bookmarks-->", &tiles("Bookmarks", &marks, &icon_folder));
+    }
+    if settings::wallpaper_on() && data.join("Wallpaper.img").is_file() {
+        page = page.replacen("<body>", "<body class=\"wallpaper\">", 1);
+    }
+    page
+}
+
+fn home_response(path: &str) -> Response<Cow<'static, [u8]>> {
+    let data = data_folder();
+    const HTML: &str = "text/html; charset=utf-8";
+    let missing = (404, "text/plain", Vec::new());
+    let (status, kind, body) = match path {
+        "/" => (200, HTML, start_page(&data).into_bytes()),
+        "/whats-new" => {
+            changelog::mark_seen(&data);
+            (200, HTML, changelog::page(&palette().css()).into_bytes())
+        }
+        "/clock.js" => (200, "text/javascript; charset=utf-8", CLOCK_SCRIPT.as_bytes().to_vec()),
+        "/wallpaper" => fs::read(data.join("Wallpaper.img")).ok().and_then(|b| picture_type(&b).map(|kind| (200, kind, b))).unwrap_or(missing),
+        _ => match path.strip_prefix("/icon/").and_then(|name| name.strip_suffix(".png")).filter(|key| icons::is_key(key)) {
+            Some(key) => fs::read(data.join("Icons").join(format!("{key}.png"))).map_or(missing, |b| (200, "image/png", b)),
+            None => missing,
+        },
     };
     Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CONTENT_TYPE, kind)
         .header("Content-Security-Policy", HOME_CSP)
-        .body(Cow::Owned(body.into_bytes()))
+        .header("Cache-Control", "no-store")
+        .body(Cow::Owned(body))
         .expect("static response headers are valid")
 }
 
@@ -3017,6 +3242,8 @@ enum Icon {
     Clock,
     Download,
     List,
+    Groups,
+    Puzzle,
 }
 
 fn icon_button(ui: &mut egui::Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> egui::Response {
@@ -3115,6 +3342,18 @@ fn paint_icon(painter: &egui::Painter, c: Pos2, icon: Icon, stroke: Stroke) {
                 painter.line_segment([c + spoke * 5.2, c + spoke * 7.6], stroke);
             }
         }
+        Icon::Groups => {
+            line(&[(-7.0, -2.0), (-7.0, -6.0), (1.0, -6.0), (1.0, -2.0)]);
+            line(&[(-1.0, -2.0), (-1.0, -4.0), (7.0, -4.0), (7.0, 0.0)]);
+            line(&[(-7.0, -2.0), (7.0, -2.0), (7.0, 6.0), (-7.0, 6.0), (-7.0, -2.0)]);
+        }
+        Icon::Puzzle => {
+            line(&[(-6.0, -6.0), (-1.5, -6.0)]);
+            painter.circle_stroke(c + vec2(0.0, -6.5), 1.6, stroke);
+            line(&[(1.5, -6.0), (6.0, -6.0), (6.0, -1.5)]);
+            painter.circle_stroke(c + vec2(6.5, 0.0), 1.6, stroke);
+            line(&[(6.0, 1.5), (6.0, 6.0), (-6.0, 6.0), (-6.0, -6.0)]);
+        }
         Icon::List => {
             for y in [-4.5, 0.0, 4.5] {
                 painter.circle_filled(c + vec2(-5.5, y), 1.1, stroke.color);
@@ -3139,6 +3378,36 @@ fn paint_icon(painter: &egui::Painter, c: Pos2, icon: Icon, stroke: Stroke) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_page_widgets_switch_on_and_off_and_titles_are_made_safe() {
+        let page = "a<!--clock{-->CLOCK<!--}clock-->b";
+        assert_eq!(keep_section(page, "clock", true), "aCLOCKb");
+        assert_eq!(keep_section(page, "clock", false), "ab");
+        assert_eq!(keep_section(page, "search", false), page);
+        assert_eq!(escape(r#"<script>"x"&'y'"#), "&lt;script&gt;&quot;x&quot;&amp;&#39;y&#39;");
+        let folder = std::env::temp_dir();
+        let html = tiles("Most visited", &[("https://a.example/".into(), "<b>Hi</b>".into()), ("javascript:alert(1)".into(), "bad".into())], &folder);
+        assert!(html.contains("&lt;b&gt;Hi&lt;/b&gt;") && html.contains("href=\"https://a.example/\""));
+        assert!(!html.contains("javascript"), "only web addresses become tiles");
+        assert!(tiles("Bookmarks", &[], &folder).is_empty());
+        let (all_off, all_on) = (START_PAGE.to_string(), START_PAGE.to_string());
+        let stripped = settings::WIDGETS.iter().fold(all_off, |page, (key, _)| keep_section(&page, key, false));
+        assert!(!stripped.contains("<form") && !stripped.contains("clock.js") && !stripped.contains("<ul>"));
+        let kept = settings::WIDGETS.iter().fold(all_on, |page, (key, _)| keep_section(&page, key, true));
+        assert!(kept.contains("<form") && kept.contains("clock.js") && !kept.contains("{-->"));
+    }
+
+    #[test]
+    fn only_real_pictures_become_wallpapers() {
+        assert_eq!(picture_type(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(picture_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(picture_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(picture_type(b"GIF89a"), Some("image/gif"));
+        assert_eq!(picture_type(b"<html>"), None);
+        assert_eq!(picture_type(b"MZ\x90\0"), None);
+        assert!(icons::is_key("example.com") && !icons::is_key("..") && !icons::is_key("a/b") && !icons::is_key(""));
+    }
 
     #[test]
     fn address_bar_tells_sites_from_searches() {
