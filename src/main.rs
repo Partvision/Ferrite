@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adblock;
+mod changelog;
 mod downloads;
 mod history;
+mod icons;
 mod importer;
 mod install;
 mod instance;
@@ -12,10 +14,12 @@ mod passwords;
 mod saved;
 mod settings;
 mod settings_ui;
+mod update;
 
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     fs::{self, File},
     path::PathBuf,
     rc::Rc,
@@ -37,10 +41,11 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler, CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler,
     FocusChangedEventHandler,
-    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler, HistoryChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
-        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
@@ -51,7 +56,7 @@ use webview2_com::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19,
         ICoreWebView2_22, ICoreWebView2BrowserExtension, ICoreWebView2Profile2, ICoreWebView2Profile7,
     },
     ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler, TrySuspendCompletedHandler,
@@ -91,6 +96,7 @@ const APP_NAME: &str = "Ferrite";
 const HOME_SCHEME: &str = "ferrite-home";
 const HOME: &str = "https://ferrite-home.localhost/";
 const START_PAGE: &str = include_str!("start.html");
+const WHATS_NEW: &str = "https://ferrite-home.localhost/whats-new";
 // Any secure form target, because search engines may redirect to a regional or consent page.
 const HOME_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action https:";
 const PRELOAD_SCRIPT: &str = include_str!("preload.js");
@@ -112,6 +118,7 @@ const SUGGESTION_ROW: f32 = 36.0;
 
 fn main() -> eframe::Result {
     let (mut shot_path, mut start_url, mut uninstall) = (None, None, false);
+    let (mut apply_update, mut relaunch) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -122,9 +129,17 @@ fn main() -> eframe::Result {
             shot_path = Some(PathBuf::from(path));
         } else if arg == "--uninstall" {
             uninstall = true;
+        } else if arg == update::APPLY_ARG {
+            apply_update = true;
+        } else if arg == update::RELAUNCH_ARG {
+            relaunch = true;
         } else {
             start_url = Some(to_url(&arg));
         }
+    }
+    if apply_update {
+        update::finish(&data_folder(), relaunch);
+        return Ok(());
     }
     if uninstall || (shot_path.is_none() && install::is_setup_program()) {
         return install::run_setup(uninstall);
@@ -282,6 +297,8 @@ enum Msg {
     Imported(Result<(String, importer::Imported), String>),
     PasswordProbe(String),
     SourcesFound(Vec<importer::Source>),
+    Update(update::Status),
+    Icon(String, egui::TextureHandle),
 }
 
 /// Converted logins waiting for Proton Pass's import screen to be ready.
@@ -428,6 +445,10 @@ struct Browser {
     restore_maximized: bool,
     history_cleaned: Option<bool>,
     cleaned_at: Option<Instant>,
+    update_status: update::Status,
+    update_allowed: bool,
+    update_restart: bool,
+    icons: HashMap<String, egui::TextureHandle>,
 }
 
 impl Browser {
@@ -468,6 +489,7 @@ impl Browser {
         if !animations_enabled() {
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
         }
+        let update_allowed = session_lock.is_some() && shot.is_none() && install::is_installed();
         Self {
             bus,
             rx,
@@ -540,6 +562,36 @@ impl Browser {
             restore_maximized: false,
             history_cleaned: None,
             cleaned_at: None,
+            update_status: update::Status::Idle,
+            update_allowed,
+            update_restart: false,
+            icons: HashMap::new(),
+        }
+    }
+
+    /// Shows saved icons for restored tabs and bookmarks at once; the pages refresh them as they load.
+    fn load_icons(&self) {
+        if self.session_lock.is_none() || self.shot.is_some() {
+            return;
+        }
+        let urls = self.tabs.iter().map(|t| &t.url).chain(self.bookmarks.iter().map(|b| &b.url));
+        let keep: HashSet<String> = urls.filter_map(|url| icons::key(url)).collect();
+        let (bus, folder) = (self.bus.clone(), self.data.join("Icons"));
+        std::thread::spawn(move || icons::load_saved(&folder, &keep, &bus));
+    }
+
+    fn icon(&self, url: &str) -> Option<&egui::TextureHandle> {
+        self.icons.get(&icons::key(url)?)
+    }
+
+    /// Clears the dot on start pages that are already open.
+    fn changelog_opened(&self) {
+        if self.shot.is_some() {
+            return;
+        }
+        changelog::mark_seen(&self.data);
+        for view in self.tabs.iter().filter(|t| t.url == HOME).filter_map(|t| t.view.as_ref()) {
+            let _ = view.reload();
         }
     }
 
@@ -645,8 +697,10 @@ impl Browser {
 
     fn save_history(&mut self) {
         self.history_dirty = false;
+        // "This session" keeps history in memory only, so nothing is left after closing or a crash.
+        let text = if self.settings.history_days == Some(0) { String::new() } else { self.history.render() };
         if self.history_can_save
-            && let Err(e) = saved::write_text(&self.data.join("History.txt"), self.history.render())
+            && let Err(e) = saved::write_text(&self.data.join("History.txt"), text)
         {
             eprintln!("could not save the history: {e}");
         }
@@ -1007,6 +1061,30 @@ impl Browser {
                     )
                     .map_err(|e| e.to_string())?;
             }
+            // The engine already fetched the icon with the page, so showing it costs no extra request.
+            if let Ok(engine) = engine.cast::<ICoreWebView2_15>() {
+                let (icon_bus, folder) = (self.bus.clone(), self.data.join("Icons"));
+                let save = self.session_lock.is_some() && self.shot.is_none();
+                engine
+                    .add_FaviconChanged(
+                        &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                            let Some(sender) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok()) else { return Ok(()) };
+                            let mut source = PWSTR::null();
+                            sender.Source(&mut source)?;
+                            let Some(key) = icons::key(&take_pwstr(source)) else { return Ok(()) };
+                            let (bus, folder) = (icon_bus.clone(), folder.clone());
+                            let handler = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                                if let (Ok(()), Some(png)) = (result, stream.as_ref().and_then(read_stream)) {
+                                    std::thread::spawn(move || icons::receive(&png, key, &folder, save, &bus));
+                                }
+                                Ok(())
+                            }));
+                            sender.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler)
+                        })),
+                        &mut token,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
             match engine.cast::<ICoreWebView2_22>() {
                 Ok(engine) => engine.AddWebResourceRequestedFilterWithRequestSourceKinds(
                     w!("http*"),
@@ -1144,7 +1222,23 @@ impl Browser {
         self.filters_started = true;
         self.filter_status = None;
         let (bus, folder, may_download) = (self.bus.clone(), self.data.join("Filters"), self.session_lock.is_some());
-        std::thread::spawn(move || bus.send(Msg::FiltersReady(adblock::prepare(&folder, may_download))));
+        std::thread::spawn(move || {
+            let saved = adblock::cached(&folder);
+            let have_rules = saved.is_some();
+            if let Some(bytes) = saved {
+                bus.send(Msg::FiltersReady(Ok(bytes)));
+            }
+            if may_download && adblock::needs_refresh(&folder) {
+                match adblock::refresh(&folder, have_rules) {
+                    Ok(bytes) => bus.send(Msg::FiltersReady(Ok(bytes))),
+                    // The saved rules keep working; the next start tries the download again.
+                    Err(_) if have_rules => {}
+                    Err(e) => bus.send(Msg::FiltersReady(Err(e))),
+                }
+            } else if !have_rules {
+                bus.send(Msg::FiltersReady(Err("the filter lists are not downloaded yet".into())));
+            }
+        });
     }
 
     fn install_ublock(&mut self) {
@@ -1461,7 +1555,15 @@ impl Browser {
                         self.note_visit(id);
                     }
                 }
-                Msg::OpenTab(url) => self.open_tab(frame, &url),
+                Msg::OpenTab(url) => {
+                    if url == WHATS_NEW {
+                        self.changelog_opened();
+                    }
+                    self.open_tab(frame, &url);
+                }
+                Msg::Icon(key, texture) => {
+                    self.icons.insert(key, texture);
+                }
                 Msg::Command(command) => self.run(command, ctx, frame),
                 Msg::Preview(png) => {
                     if let Some(shot) = &mut self.shot {
@@ -1568,6 +1670,7 @@ impl Browser {
                     };
                     self.import_status = Some(status);
                 }
+                Msg::Update(status) => self.update_status = status,
                 Msg::Crashed(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         // A page that keeps crashing stays on the engine's error page instead of looping.
@@ -1726,13 +1829,17 @@ impl Browser {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     for bookmark in &self.bookmarks {
-                        let name = if bookmark.title.is_empty() { &bookmark.url } else { &bookmark.title };
+                        let name = if bookmark.title.trim().is_empty() { history::host(&bookmark.url) } else { bookmark.title.trim() };
                         let mut label: String = name.chars().take(24).collect();
                         if name.chars().count() > 24 {
                             label.push_str("...");
                         }
                         let text = egui::RichText::new(label).size(12.5).color(palette().text);
-                        if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                        let button = match self.icon(&bookmark.url) {
+                            Some(icon) => egui::Button::image_and_text(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(14.0)), text),
+                            None => egui::Button::new(text),
+                        };
+                        if ui.add(button.frame(false)).on_hover_text(&bookmark.url).clicked() {
                             open = Some(bookmark.url.clone());
                         }
                     }
@@ -1767,6 +1874,9 @@ impl Browser {
             ui.painter().circle_filled(dot + 3.5 * vec2(t.cos(), t.sin()), 2.0, p.accent);
             // Background spinners don't need a smooth redraw.
             ui.ctx().request_repaint_after(Duration::from_millis(if active { 33 } else { 250 }));
+        } else if let Some(icon) = self.icon(&tab.url) {
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            ui.painter().image(icon.id(), Rect::from_center_size(dot, Vec2::splat(16.0)), uv, Color32::WHITE);
         } else {
             ui.painter().circle_filled(dot, 3.0, if active { p.accent } else { p.disabled });
         }
@@ -2345,12 +2455,21 @@ impl eframe::App for Browser {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.settings.history_days == Some(0) {
+            self.downloads.borrow_mut().retain(|d| d.active());
+            self.downloads_dirty.set(true);
+            self.session_dirty = true;
+            self.history_dirty = true;
+        }
         if self.session_dirty {
             self.save_session();
         }
         self.save_settings();
         if self.history_dirty {
             self.save_history();
+        }
+        if self.update_allowed && (self.settings.auto_update || self.update_restart) {
+            update::start_install(&self.data.join("Updates"), self.update_restart);
         }
     }
 
@@ -2364,12 +2483,16 @@ impl eframe::App for Browser {
                 return;
             }
             self.restore_tabs(frame);
+            self.load_icons();
             self.check_for_pass();
             self.intro = self.intro.map(|_| Instant::now());
             if self.shot.is_none() {
                 self.clean_history();
             }
             self.load_filters();
+            if self.settings.auto_update {
+                self.check_for_updates(false);
+            }
         }
         if self.hwnd.is_none() {
             self.hwnd = style_window(frame);
@@ -2708,7 +2831,11 @@ fn home_response(path: &str) -> Response<Cow<'static, [u8]>> {
             .replace("https://duckduckgo.com/", engine.action)
             .replace("name=\"q\"", &format!("name=\"{}\"", engine.field))
             .replace("Search the web", &format!("Search with {}", engine.name));
-        (200, page)
+        let dot = if changelog::unseen(&data_folder()) { r#"<span class="dot"></span><span class="hidden">, not read yet</span>"# } else { "" };
+        (200, page.replace("<!--dot-->", dot))
+    } else if path == "/whats-new" {
+        changelog::mark_seen(&data_folder());
+        (200, changelog::page(&palette().css()))
     } else {
         (404, String::new())
     };

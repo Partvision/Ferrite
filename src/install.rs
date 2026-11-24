@@ -141,10 +141,38 @@ fn create_shortcut(exe: &Path, shortcut: &Path) -> Result<(), String> {
     }
 }
 
-/// Copies the program in and registers it. Saved tabs, bookmarks and logins are never touched.
-fn install_to(source: &Path, dir: &Path, menu: &Path, root: HKEY) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(menu).map_err(|e| e.to_string())?;
+pub fn installed_exe() -> Option<PathBuf> {
+    Some(install_dir()?.join("ferrite.exe"))
+}
+
+/// True only for the installed copy, so builds and portable copies never replace themselves.
+pub fn is_installed() -> bool {
+    let real = |path: PathBuf| fs::canonicalize(path).ok();
+    matches!((env::current_exe().ok().and_then(real), installed_exe().and_then(real)), (Some(a), Some(b)) if a == b)
+}
+
+/// Swaps in a new version; the person's shortcuts and default-browser choice stay as they are.
+pub fn update_program(source: &Path) -> Result<(), String> {
+    let dir = install_dir().ok_or("install folder not found")?;
+    if !dir.join("ferrite.exe").is_file() {
+        return Err("Ferrite is not installed".into());
+    }
+    swap_program(source, &dir)?;
+    // The closed window's program file stays locked for a moment after it gives up the session.
+    let previous = dir.join("ferrite.previous");
+    for _ in 0..40 {
+        if !previous.exists() || fs::remove_file(&previous).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if read_text(HKEY_CURRENT_USER, UNINSTALL_KEY, "InstallLocation").is_some_and(|location| Path::new(&location) == dir) {
+        let _ = set_text(HKEY_CURRENT_USER, UNINSTALL_KEY, Some("DisplayVersion"), env!("CARGO_PKG_VERSION"));
+    }
+    Ok(())
+}
+
+fn swap_program(source: &Path, dir: &Path) -> Result<PathBuf, String> {
     let exe = dir.join("ferrite.exe");
     let incoming = dir.join("ferrite.new");
     fs::copy(source, &incoming).map_err(|e| format!("could not copy Ferrite: {e}"))?;
@@ -160,6 +188,14 @@ fn install_to(source: &Path, dir: &Path, menu: &Path, root: HKEY) -> Result<Path
         return Err(format!("could not put Ferrite in place: {e}"));
     }
     let _ = fs::remove_file(&previous);
+    Ok(exe)
+}
+
+/// Copies the program in and registers it. Saved tabs, bookmarks and logins are never touched.
+fn install_to(source: &Path, dir: &Path, menu: &Path, root: HKEY) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(menu).map_err(|e| e.to_string())?;
+    let exe = swap_program(source, dir)?;
 
     create_shortcut(&exe, &menu.join("Ferrite.lnk"))?;
     register_browser(root, &exe)?;

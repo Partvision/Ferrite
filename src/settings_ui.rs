@@ -8,6 +8,7 @@ use eframe::egui::{
 use crate::{
     Browser, Icon, Msg, PassState, apply_theme, history, importer, install, paint_icon,
     settings::{ACCENTS, BASES, HISTORY_CHOICES, Palette, SEARCH_ENGINES, Settings, palette},
+    update,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,7 +27,7 @@ const SECTIONS: [(SettingsTab, &str, &str); 6] = [
     (SettingsTab::Privacy, "Privacy", "Control ad blocking and how long history is kept."),
     (SettingsTab::Speed, "Speed", "Trade a little convenience for memory, or the other way round."),
     (SettingsTab::Import, "Import", "Bring your bookmarks, history and passwords with you."),
-    (SettingsTab::General, "General", "Default browser and app details."),
+    (SettingsTab::General, "General", "Updates, default browser and app details."),
 ];
 
 #[derive(Clone, Copy)]
@@ -56,6 +57,8 @@ struct Actions {
     done: bool,
     clean_now: bool,
     make_default: bool,
+    check_update: bool,
+    restart_update: bool,
     import_file: bool,
     scan: bool,
     pick_folder: bool,
@@ -438,7 +441,46 @@ impl Browser {
         });
     }
 
-    fn general_section(&self, ui: &mut Ui, actions: &mut Actions) {
+    fn updates_card(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
+        card(ui, "Updates", |ui| {
+            if !self.update_allowed {
+                hint(ui, "Updates work in the installed copy of Ferrite.");
+                return;
+            }
+            toggle(ui, &mut chosen.auto_update, "Update Ferrite automatically");
+            hint(ui, "Checks once a day and installs signed updates when you close Ferrite.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| match &self.update_status {
+                update::Status::Checking => {
+                    ui.add(egui::Spinner::new().size(14.0).color(palette().accent));
+                    hint(ui, "Checking for updates...");
+                }
+                update::Status::Ready(version) => {
+                    actions.restart_update = ui.button("Restart to update").clicked();
+                    hint(ui, &format!("Version {version} is ready."));
+                }
+                status => {
+                    actions.check_update = ui.button("Check for updates").clicked();
+                    match status {
+                        update::Status::Current => hint(ui, "Ferrite is up to date."),
+                        update::Status::Failed(e) => hint(ui, &format!("Couldn't update: {e}.")),
+                        _ => {}
+                    }
+                }
+            });
+        });
+    }
+
+    pub(crate) fn check_for_updates(&mut self, forced: bool) {
+        if self.update_allowed && self.update_status != update::Status::Checking {
+            self.update_status = update::Status::Checking;
+            let (bus, folder) = (self.bus.clone(), self.data.join("Updates"));
+            std::thread::spawn(move || bus.send(Msg::Update(update::check(&folder, forced))));
+        }
+    }
+
+    fn general_section(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
+        self.updates_card(ui, chosen, actions);
         card(ui, "Default browser", |ui| {
             if self.is_default {
                 hint(ui, "Ferrite is your default browser.");
@@ -544,7 +586,7 @@ impl Browser {
                         SettingsTab::Privacy => self.privacy_section(ui, &mut chosen, &mut actions),
                         SettingsTab::Speed => self.speed_section(ui, &mut chosen),
                         SettingsTab::Import => self.import_section(ui, &mut actions),
-                        SettingsTab::General => self.general_section(ui, &mut actions),
+                        SettingsTab::General => self.general_section(ui, &mut chosen, &mut actions),
                     }
                     ui.add_space(18.0);
                 });
@@ -562,6 +604,13 @@ impl Browser {
         }
         if actions.make_default {
             self.default_error = install::offer_as_default().err();
+        }
+        if actions.check_update {
+            self.check_for_updates(true);
+        }
+        if actions.restart_update {
+            self.update_restart = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if chosen != self.settings {
             let blocker_changed = chosen.ad_blocker != self.settings.ad_blocker;

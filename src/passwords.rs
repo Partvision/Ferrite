@@ -219,12 +219,12 @@ fn proto_fields(mut data: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     Some(fields)
 }
 
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     let mut out = [0; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then_some(out)
 }
 
-fn rsa_verifies(public_key: &[u8], signature: &[u8], digest: &[u8; 32]) -> bool {
+pub fn rsa_verifies(public_key: &[u8], signature: &[u8], digest: &[u8; 32]) -> bool {
     unsafe {
         let mut info: *mut CERT_PUBLIC_KEY_INFO = std::ptr::null_mut();
         let mut length = 0;
