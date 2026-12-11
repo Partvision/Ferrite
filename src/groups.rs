@@ -4,7 +4,12 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, Color32, FontId, Rect, Role, Sense, Ui, WidgetInfo, vec2};
 
-use crate::{Browser, palette, saved::Group, swatch};
+use crate::{
+    Browser,
+    menu::{self, Item},
+    palette,
+    saved::Group,
+};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
@@ -26,6 +31,16 @@ pub enum TabAction {
     NewGroup,
     Join(u64),
     Leave,
+    Split(SplitAction),
+}
+
+#[derive(Clone, Copy)]
+pub enum SplitAction {
+    /// Starts a split view of the tab being looked at and this one.
+    With,
+    Add,
+    Remove,
+    Exit,
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +48,8 @@ pub enum GroupAction {
     Toggle,
     Ungroup,
     Close,
+    Rename,
+    Color(usize),
 }
 
 pub fn color(group: &Group) -> Color32 {
@@ -118,6 +135,7 @@ impl Browser {
             }
             TabAction::Join(id) => self.set_group(index, Some(id)),
             TabAction::Leave => self.set_group(index, None),
+            TabAction::Split(action) => self.run_split_action(index, action),
         }
     }
 
@@ -138,26 +156,49 @@ impl Browser {
                     self.close(index, ctx, frame);
                 }
             }
+            GroupAction::Rename => {
+                let name = self.group(id).map(|g| g.name.clone()).unwrap_or_default();
+                self.renaming = Some((crate::Rename::Group(id), name));
+            }
+            GroupAction::Color(color) => {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.color = color % COLORS.len();
+                }
+            }
         }
         self.session_dirty = true;
     }
 
     /// The right-click menu of a tab.
-    pub(crate) fn tab_menu(&self, ui: &mut Ui, index: usize) -> Option<TabAction> {
-        let current = self.tabs[index].group;
-        let mut chosen = None;
-        if ui.button("Add to new group").clicked() {
-            chosen = Some(TabAction::NewGroup);
-        }
+    pub(crate) fn tab_menu(&self, index: usize) -> Option<TabAction> {
+        let (current, id) = (self.tabs[index].group, self.tabs[index].id);
+        let (mut items, mut actions) = (Vec::new(), Vec::new());
+        let mut add = |item: Item, action: TabAction| {
+            items.push(item);
+            actions.push(action);
+        };
+        add(menu::action("Add to new group"), TabAction::NewGroup);
         for group in self.groups.iter().filter(|g| Some(g.id) != current) {
-            if ui.button(format!("Add to {}", label(group))).clicked() {
-                chosen = Some(TabAction::Join(group.id));
-            }
+            add(menu::action(format!("Add to {}", label(group))), TabAction::Join(group.id));
         }
-        if current.is_some() && ui.button("Remove from group").clicked() {
-            chosen = Some(TabAction::Leave);
+        if current.is_some() {
+            add(menu::action("Remove from group"), TabAction::Leave);
         }
-        chosen
+        let split = &self.split;
+        if split.contains(&id) {
+            add(menu::action("Remove from split view"), TabAction::Split(SplitAction::Remove));
+            add(menu::action("Exit split view"), TabAction::Split(SplitAction::Exit));
+        } else if self.split_shown() && split.len() < 4 {
+            add(menu::action(format!("Add to split view ({} of 4)", split.len() + 1)), TabAction::Split(SplitAction::Add));
+        } else if index != self.active {
+            add(menu::action("Split view with current tab"), TabAction::Split(SplitAction::With));
+        }
+        // Group items first, then a line before the split view items.
+        let groups = 1 + self.groups.iter().filter(|g| Some(g.id) != current).count() + usize::from(current.is_some());
+        if items.len() > groups {
+            items.insert(groups, Item::Separator);
+        }
+        menu::show(self.hwnd, &items).and_then(|chosen| actions.get(chosen).copied())
     }
 
     /// The text on a group's label: its name, plus how many tabs it hides when collapsed.
@@ -194,46 +235,30 @@ impl Browser {
             ui.painter().rect_filled(pill, 6, if response.hovered() { fill.gamma_multiply(0.85) } else { fill });
             ui.painter().with_clip_rect(pill.intersect(ui.clip_rect())).text(pill.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(12.0), text_on(fill));
         }
-        let mut action = response.clicked().then_some(GroupAction::Toggle);
-        // Stays open while typing a name; closes when clicking elsewhere.
-        egui::Popup::context_menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            if let Some(chosen) = self.group_menu(ui, id) {
-                action = Some(chosen);
-            }
-        });
-        action
+        if response.clicked() {
+            return Some(GroupAction::Toggle);
+        }
+        if response.secondary_clicked() {
+            return self.group_menu(&group);
+        }
+        None
     }
 
-    fn group_menu(&mut self, ui: &mut Ui, id: u64) -> Option<GroupAction> {
-        let index = self.groups.iter().position(|g| g.id == id)?;
-        ui.set_min_width(230.0);
-        let edit = egui::TextEdit::singleline(&mut self.groups[index].name).hint_text("Name this group").char_limit(40).desired_width(220.0);
-        if ui.add(edit).changed() {
-            self.session_dirty = true;
+    fn group_menu(&self, group: &Group) -> Option<GroupAction> {
+        let colors = COLORS.iter().enumerate().map(|(number, (name, _))| menu::checked(*name, group.color == number)).collect();
+        let items = [
+            menu::action("Rename group..."),
+            Item::Sub("Color".into(), colors),
+            Item::Separator,
+            menu::action(if group.collapsed { "Expand group" } else { "Collapse group" }),
+            menu::action("Ungroup"),
+            menu::action("Close group"),
+        ];
+        match menu::show(self.hwnd, &items)? {
+            0 => Some(GroupAction::Rename),
+            n if n <= COLORS.len() => Some(GroupAction::Color(n - 1)),
+            n => [GroupAction::Toggle, GroupAction::Ungroup, GroupAction::Close].get(n - COLORS.len() - 1).copied(),
         }
-        ui.horizontal_wrapped(|ui| {
-            for (number, (name, fill)) in COLORS.iter().enumerate() {
-                if swatch(ui, *fill, name, self.groups[index].color == number).clicked() {
-                    self.groups[index].color = number;
-                    self.session_dirty = true;
-                }
-            }
-        });
-        ui.separator();
-        let mut action = None;
-        if ui.button(if self.groups[index].collapsed { "Expand group" } else { "Collapse group" }).clicked() {
-            action = Some(GroupAction::Toggle);
-        }
-        if ui.button("Ungroup").clicked() {
-            action = Some(GroupAction::Ungroup);
-        }
-        if ui.button("Close group").clicked() {
-            action = Some(GroupAction::Close);
-        }
-        if action.is_some() {
-            ui.close();
-        }
-        action
     }
 }
 

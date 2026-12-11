@@ -46,14 +46,20 @@ pub fn tool_name(tool: Tool) -> &'static str {
     TOOLS.iter().find(|t| t.0 == tool).map_or("", |t| t.2)
 }
 
-pub const WIDGETS: [(&str, &str); 6] = [
+pub const WIDGETS: [(&str, &str); 7] = [
     ("clock", "Clock and greeting"),
     ("search", "Search box"),
     ("whatsnew", "What's new button"),
     ("topsites", "Most visited sites"),
     ("bookmarks", "Bookmarks"),
     ("shortcuts", "Keyboard shortcuts"),
+    ("weather", "Weather"),
 ];
+
+/// What a site gets when it asks for a device or feature: ask each time, always allow, or always block.
+pub const PERMISSION_CHOICES: [&str; 3] = ["Ask", "Allow", "Block"];
+pub const PERMISSIONS: [(&str, &str); 4] = [("microphone", "Microphone"), ("camera", "Camera"), ("location", "Location"), ("notifications", "Notifications")];
+pub const ZOOMS: [u16; 9] = [67, 75, 80, 90, 100, 110, 125, 150, 175];
 
 pub const DENSITIES: [(&str, f32); 3] = [("Compact", 0.84), ("Standard", 1.0), ("Roomy", 1.16)];
 
@@ -127,7 +133,7 @@ static CURRENT_DENSITY: AtomicU8 = AtomicU8::new(1);
 static CURRENT_WIDGETS: AtomicU8 = AtomicU8::new(DEFAULT_WIDGETS);
 static CURRENT_WALLPAPER: AtomicU8 = AtomicU8::new(0);
 
-const DEFAULT_WIDGETS: u8 = 0b10_0110;
+const DEFAULT_WIDGETS: u8 = 0b110_0110;
 
 pub fn palette() -> Palette {
     let index = CURRENT_BASE.load(Ordering::Relaxed).min(BASES.len() - 1);
@@ -204,11 +210,22 @@ pub struct Settings {
     pub panel_opacity: u8,
     pub panel_blur: bool,
     pub layouts: [Layout; 6],
-    /// The floating panel's place and size relative to the window: x, y, width, height.
-    pub panel_rect: Option<[i16; 4]>,
     pub toolbar: [(Tool, bool); 7],
     pub widgets: u8,
     pub wallpaper: bool,
+    /// Lets the engine draw with the graphics card; turning it off needs a restart.
+    pub hardware_accel: bool,
+    pub smooth_scroll: bool,
+    pub block_autoplay: bool,
+    /// Page zoom for new pages, in percent, one of `ZOOMS`.
+    pub zoom: u16,
+    pub ask_download: bool,
+    pub echo_cancel: bool,
+    pub noise_suppress: bool,
+    pub auto_gain: bool,
+    /// One `PERMISSION_CHOICES` index per entry of `PERMISSIONS`.
+    pub permissions: [u8; 4],
+    pub fahrenheit: bool,
 }
 
 impl Default for Settings {
@@ -229,10 +246,19 @@ impl Default for Settings {
             panel_opacity: 96,
             panel_blur: true,
             layouts: [Layout::Floating; 6],
-            panel_rect: None,
             toolbar: TOOLS.map(|t| (t.0, true)),
             widgets: DEFAULT_WIDGETS,
             wallpaper: false,
+            hardware_accel: true,
+            smooth_scroll: true,
+            block_autoplay: false,
+            zoom: 100,
+            ask_download: false,
+            echo_cancel: true,
+            noise_suppress: true,
+            auto_gain: true,
+            permissions: [0; 4],
+            fahrenheit: false,
         }
     }
 }
@@ -322,15 +348,27 @@ impl Settings {
                         }
                     }
                 }
-                "panel_rect" => {
-                    let numbers: Vec<i16> = value.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-                    if let [x, y, w, h] = numbers[..]
-                        && w >= 260
-                        && h >= 220
-                    {
-                        settings.panel_rect = Some([x, y, w, h]);
+                "hardware_accel" => settings.hardware_accel = value != "off",
+                "smooth_scroll" => settings.smooth_scroll = value != "off",
+                "block_autoplay" => settings.block_autoplay = value == "on",
+                "zoom" => {
+                    if let Some(zoom) = value.parse().ok().filter(|z| ZOOMS.contains(z)) {
+                        settings.zoom = zoom;
                     }
                 }
+                "ask_download" => settings.ask_download = value == "on",
+                "echo_cancel" => settings.echo_cancel = value != "off",
+                "noise_suppress" => settings.noise_suppress = value != "off",
+                "auto_gain" => settings.auto_gain = value != "off",
+                "permissions" => {
+                    for (name, choice) in value.split(',').filter_map(|pair| pair.split_once(':')) {
+                        let choice = PERMISSION_CHOICES.iter().position(|c| c.eq_ignore_ascii_case(choice));
+                        if let (Some(index), Some(choice)) = (PERMISSIONS.iter().position(|p| p.0 == name), choice) {
+                            settings.permissions[index] = choice as u8;
+                        }
+                    }
+                }
+                "temperature" => settings.fahrenheit = value == "f",
                 "toolbar" => {
                     if let Some(toolbar) = parse_toolbar(value) {
                         settings.toolbar = toolbar;
@@ -378,9 +416,20 @@ impl Settings {
             widgets.join(","),
             on(self.wallpaper),
         ));
-        if let Some([x, y, w, h]) = self.panel_rect {
-            text.push_str(&format!("panel_rect={x},{y},{w},{h}\n"));
-        }
+        let permissions: Vec<String> = PERMISSIONS.iter().zip(self.permissions).map(|(p, c)| format!("{}:{}", p.0, PERMISSION_CHOICES[usize::from(c).min(2)].to_lowercase())).collect();
+        text.push_str(&format!(
+            "hardware_accel={}\nsmooth_scroll={}\nblock_autoplay={}\nzoom={}\nask_download={}\necho_cancel={}\nnoise_suppress={}\nauto_gain={}\npermissions={}\ntemperature={}\n",
+            on(self.hardware_accel),
+            on(self.smooth_scroll),
+            on(self.block_autoplay),
+            self.zoom,
+            on(self.ask_download),
+            on(self.echo_cancel),
+            on(self.noise_suppress),
+            on(self.auto_gain),
+            permissions.join(","),
+            if self.fahrenheit { "f" } else { "c" },
+        ));
         text
     }
 
@@ -399,6 +448,22 @@ impl Settings {
 
     pub fn layout(&self, module: crate::modules::Module) -> Layout {
         self.layouts[module.index()]
+    }
+
+    /// The engine's start flags; they only change when Ferrite restarts.
+    pub fn engine_args(&self) -> String {
+        // Replaces wry's default flags, which would turn the engine's SmartScreen protection off.
+        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI");
+        if !self.hardware_accel {
+            args.push_str(" --disable-gpu --disable-gpu-compositing");
+        }
+        if !self.smooth_scroll {
+            args.push_str(" --disable-smooth-scrolling");
+        }
+        if self.block_autoplay {
+            args.push_str(" --autoplay-policy=user-gesture-required");
+        }
+        args
     }
 
     /// The look-and-feel part of the settings as a theme file anyone can share.
@@ -469,10 +534,19 @@ mod tests {
                 panel_opacity: 70,
                 panel_blur: false,
                 layouts,
-                panel_rect: Some([-40, 60, 400, 520]),
                 toolbar,
-                widgets: 0b11_0001,
+                widgets: 0b111_0001,
                 wallpaper: true,
+                hardware_accel: false,
+                smooth_scroll: false,
+                block_autoplay: true,
+                zoom: 125,
+                ask_download: true,
+                echo_cancel: false,
+                noise_suppress: false,
+                auto_gain: false,
+                permissions: [1, 2, 0, 2],
+                fahrenheit: true,
             };
             assert_eq!(Settings::parse(&settings.render()), settings);
         }
@@ -488,7 +562,8 @@ mod tests {
         assert!(parse_toolbar("history,downloads,groups,extensions,settings,passwords,bookmarks,rocket").is_none());
         assert_eq!(parse_widgets(""), Some(0));
         assert_eq!(parse_widgets("clock,shortcuts"), Some(0b10_0001));
-        assert_eq!(parse_widgets("clock,weather"), None);
+        assert_eq!(parse_widgets("clock,weather"), Some(0b100_0001));
+        assert_eq!(parse_widgets("clock,horoscope"), None);
     }
 
     #[test]

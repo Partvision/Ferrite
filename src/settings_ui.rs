@@ -6,10 +6,12 @@ use eframe::egui::{
 };
 
 use crate::{
-    Browser, Icon, Msg, PassState, apply_theme, history, importer, install,
+    Browser, Icon, Msg, PassState, apply_theme, base_folder, history, importer, install, media,
     modules::{LAYOUTS, Layout as ToolLayout, MODULES, Module, layout_switch},
-    paint_icon,
-    settings::{ACCENTS, BASES, DENSITIES, HISTORY_CHOICES, Palette, SEARCH_ENGINES, Settings, WIDGETS, palette, tool_name},
+    paint_icon, profile_name, profiles,
+    settings::{
+        ACCENTS, BASES, DENSITIES, HISTORY_CHOICES, PERMISSION_CHOICES, PERMISSIONS, Palette, SEARCH_ENGINES, Settings, WIDGETS, ZOOMS, palette, tool_name,
+    },
     update,
 };
 
@@ -19,17 +21,21 @@ pub enum SettingsTab {
     Search,
     Privacy,
     Speed,
+    Media,
+    Profiles,
     Import,
     General,
 }
 
-const SECTIONS: [(SettingsTab, &str, &str); 6] = [
+const SECTIONS: [(SettingsTab, &str, &str); 8] = [
     (SettingsTab::Appearance, "Appearance", "Make Ferrite look the way you like."),
     (SettingsTab::Search, "Search", "Choose what the address bar and start page search with."),
     (SettingsTab::Privacy, "Privacy", "Control ad blocking and how long history is kept."),
-    (SettingsTab::Speed, "Speed", "Trade a little convenience for memory, or the other way round."),
+    (SettingsTab::Speed, "Performance", "Graphics, scrolling, and trading convenience for memory."),
+    (SettingsTab::Media, "Sound and sites", "Your microphone and speakers, and what sites may use."),
+    (SettingsTab::Profiles, "Profiles", "Separate tabs, bookmarks and logins for each person or use."),
     (SettingsTab::Import, "Import", "Bring your bookmarks, history and passwords with you."),
-    (SettingsTab::General, "General", "Updates, default browser and app details."),
+    (SettingsTab::General, "General", "Updates, downloads, default browser and app details."),
 ];
 
 #[derive(Clone, Copy)]
@@ -70,6 +76,15 @@ struct Actions {
     scan: bool,
     pick_folder: bool,
     import_choice: Option<usize>,
+    restart: bool,
+    weather_city: Option<String>,
+    find_weather: bool,
+    list_devices: bool,
+    devices: Option<media::Devices>,
+    profile_text: Option<String>,
+    create_profile: bool,
+    open_profile: Option<String>,
+    delete_profile: Option<String>,
 }
 
 fn paint_badge(painter: &egui::Painter, c: Pos2, r: f32, color: Color32, shape: BadgeShape, letter: &str) {
@@ -128,6 +143,15 @@ fn section_icon(painter: &egui::Painter, c: Pos2, tab: SettingsTab, stroke: Stro
         }
         SettingsTab::Privacy => line(&[(0.0, -8.0), (6.5, -5.5), (6.5, 0.5), (3.5, 5.0), (0.0, 8.0), (-3.5, 5.0), (-6.5, 0.5), (-6.5, -5.5), (0.0, -8.0)]),
         SettingsTab::Speed => line(&[(2.0, -8.0), (-5.0, 1.0), (0.0, 1.0), (-2.0, 8.0), (5.0, -1.0), (0.0, -1.0), (2.0, -8.0)]),
+        SettingsTab::Media => {
+            painter.rect_stroke(Rect::from_center_size(c + vec2(0.0, -2.5), vec2(6.0, 10.0)), 3.0, stroke, egui::StrokeKind::Middle);
+            line(&[(-5.0, 0.0), (-5.0, 1.5), (-2.5, 4.5), (2.5, 4.5), (5.0, 1.5), (5.0, 0.0)]);
+            line(&[(0.0, 4.5), (0.0, 8.0)]);
+        }
+        SettingsTab::Profiles => {
+            painter.circle_stroke(c + vec2(0.0, -3.5), 3.5, stroke);
+            line(&[(-6.5, 8.0), (-6.0, 4.5), (-3.0, 2.0), (3.0, 2.0), (6.0, 4.5), (6.5, 8.0)]);
+        }
         SettingsTab::Import => paint_icon(painter, c, Icon::Download, stroke),
         SettingsTab::General => paint_icon(painter, c, Icon::Gear, stroke),
     }
@@ -367,7 +391,7 @@ impl Browser {
             }
         });
         card(ui, "Tools and panels", |ui| {
-            hint(ui, "Choose how each tool opens. Floating panels can be dragged by their title and resized from their edges.");
+            hint(ui, "Choose how each tool opens. Floating panels drop down under the toolbar, like a menu, and close when you go back to the page.");
             ui.add_space(6.0);
             for module in MODULES {
                 ui.horizontal(|ui| {
@@ -384,6 +408,14 @@ impl Browser {
             ui.add_space(8.0);
             ui.add(egui::Slider::new(&mut chosen.panel_opacity, 50..=100).suffix("%").text("Floating panel solidity"));
             ui.checkbox(&mut chosen.panel_blur, "Blur what's behind floating panels");
+        });
+        card(ui, "Page zoom", |ui| {
+            hint(ui, "How large pages are drawn. Applies to every tab.");
+            ui.horizontal_wrapped(|ui| {
+                for zoom in ZOOMS {
+                    ui.selectable_value(&mut chosen.zoom, zoom, format!("{zoom}%"));
+                }
+            });
         });
         card(ui, "New tab page", |ui| {
             hint(ui, "Show on the new tab page");
@@ -403,6 +435,25 @@ impl Browser {
                 }
             });
             hint(ui, "A PNG, JPEG, WebP or GIF picture up to 15 MB. Ferrite keeps its own copy on this PC.");
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Weather").size(14.0).color(palette().text));
+            ui.horizontal(|ui| {
+                let mut city = self.weather_city.clone();
+                let edit = ui.add(egui::TextEdit::singleline(&mut city).hint_text("Your town or city").desired_width(220.0).char_limit(80));
+                if edit.changed() {
+                    actions.weather_city = Some(city);
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                actions.find_weather = ui.add_enabled(!self.weather_busy, egui::Button::new("Show weather")).clicked() || enter;
+                ui.selectable_value(&mut chosen.fahrenheit, false, "\u{b0}C");
+                ui.selectable_value(&mut chosen.fahrenheit, true, "\u{b0}F");
+            });
+            hint(ui, "Forecasts come from Open-Meteo. Only the place's map position is sent, every half hour while the widget is on. Clear the box to remove it.");
+            if let Some(status) = &self.weather_status {
+                hint(ui, status);
+            }
         });
         card(ui, "Theme files", |ui| {
             hint(ui, "Save your look to a file, or load one someone shared. Only the look travels: privacy and search choices stay yours.");
@@ -475,8 +526,34 @@ impl Browser {
         });
     }
 
-    fn speed_section(&self, ui: &mut Ui, chosen: &mut Settings) {
-        card(ui, "", |ui| {
+    /// Offers a restart when a choice only takes effect once the engine starts again.
+    fn restart_card(&self, ui: &mut Ui, chosen: &Settings, actions: &mut Actions) {
+        if chosen.engine_args() != self.engine_flags && self.shot.is_none() {
+            card(ui, "", |ui| {
+                ui.horizontal(|ui| {
+                    hint(ui, "Restart Ferrite to apply your changes. Your tabs come back.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        actions.restart = ui.add(egui::Button::new(RichText::new("Restart now").color(palette().on_accent())).fill(palette().accent)).clicked();
+                    });
+                });
+            });
+        }
+    }
+
+    fn speed_section(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
+        self.restart_card(ui, chosen, actions);
+        card(ui, "Graphics", |ui| {
+            option_row(ui, "Use hardware acceleration when available", "Lets your graphics card draw pages and video. Turn off if pages flicker, go black or crash. Needs a restart.", 46.0, |ui| {
+                toggle(ui, &mut chosen.hardware_accel, "Use hardware acceleration when available");
+            });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(10.0);
+            option_row(ui, "Smooth scrolling", "Animates scrolling with the mouse wheel and keys. Needs a restart.", 46.0, |ui| {
+                toggle(ui, &mut chosen.smooth_scroll, "Smooth scrolling");
+            });
+        });
+        card(ui, "Memory", |ui| {
             option_row(ui, "Put background tabs to sleep after a minute", "Saves memory and battery. Tabs playing sound stay awake, and sleeping tabs keep their place.", 46.0, |ui| {
                 toggle(ui, &mut chosen.sleep_tabs, "Put background tabs to sleep after a minute");
             });
@@ -486,6 +563,127 @@ impl Browser {
             option_row(ui, "Pre-load pages when you point at a link", "Opens links faster, but the site sees a visit to pages you only pointed at. Same-site links only.", 46.0, |ui| {
                 toggle(ui, &mut chosen.preload, "Pre-load pages when you point at a link");
             });
+        });
+    }
+
+    fn media_section(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
+        if !self.devices_listed {
+            actions.list_devices = true;
+        }
+        self.restart_card(ui, chosen, actions);
+        let mut devices = self.media_devices.clone();
+        let picker = |ui: &mut Ui, id: &str, current: &mut String, names: &[String]| {
+            let shown = if current.is_empty() { "Windows default".to_string() } else { current.clone() };
+            egui::ComboBox::from_id_salt(id).width(320.0).selected_text(shown).show_ui(ui, |ui| {
+                ui.selectable_value(current, String::new(), "Windows default");
+                for name in names {
+                    ui.selectable_value(current, name.clone(), name);
+                }
+                // A chosen device that's unplugged stays chosen, so it works again once it's back.
+                if !current.is_empty() && !names.contains(current) {
+                    ui.label(RichText::new(format!("{current} (not connected)")).color(palette().muted));
+                }
+            });
+        };
+        card(ui, "Microphone", |ui| {
+            picker(ui, "microphone", &mut devices.microphone, &self.microphones);
+            ui.add_space(10.0);
+            option_row(ui, "Echo cancellation", "Stops others hearing themselves through your speakers.", 46.0, |ui| toggle(ui, &mut chosen.echo_cancel, "Echo cancellation"));
+            ui.add_space(8.0);
+            option_row(ui, "Noise suppression", "Filters out fans, typing and other steady background noise.", 46.0, |ui| toggle(ui, &mut chosen.noise_suppress, "Noise suppression"));
+            ui.add_space(8.0);
+            option_row(ui, "Automatic volume", "Evens out how loud you sound. Turn off for music or a studio microphone.", 46.0, |ui| toggle(ui, &mut chosen.auto_gain, "Automatic volume"));
+        });
+        card(ui, "Speakers", |ui| {
+            picker(ui, "speaker", &mut devices.speaker, &self.speakers);
+            ui.add_space(6.0);
+            hint(ui, "Where sites play audio and video. Some sites choose their own device.");
+        });
+        ui.horizontal(|ui| {
+            hint(ui, "Device choices apply to pages opened or reloaded after the change.");
+            if ui.small_button("Refresh devices").clicked() {
+                actions.list_devices = true;
+            }
+        });
+        ui.add_space(12.0);
+        if devices != self.media_devices {
+            actions.devices = Some(devices);
+        }
+        card(ui, "Site permissions", |ui| {
+            hint(ui, "What happens when a site asks to use these. Ask shows a prompt each time.");
+            ui.add_space(6.0);
+            for (index, (_, name)) in PERMISSIONS.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(*name).color(palette().text)));
+                    for (choice, label) in PERMISSION_CHOICES.iter().enumerate() {
+                        let option = ui.selectable_label(usize::from(chosen.permissions[index]) == choice, *label);
+                        option.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, usize::from(chosen.permissions[index]) == choice, format!("{name}: {label}")));
+                        if option.clicked() {
+                            chosen.permissions[index] = choice as u8;
+                        }
+                    }
+                });
+            }
+        });
+        card(ui, "Autoplay", |ui| {
+            option_row(ui, "Block videos that play sound by themselves", "Sound only starts after you click or press a key on the page. Needs a restart.", 46.0, |ui| {
+                toggle(ui, &mut chosen.block_autoplay, "Block videos that play sound by themselves");
+            });
+        });
+    }
+
+    fn profiles_section(&self, ui: &mut Ui, actions: &mut Actions) {
+        let current = profile_name();
+        card(ui, "", |ui| {
+            let name = if current.is_empty() { profiles::DEFAULT_NAME } else { current };
+            hint(ui, &format!("This window uses the {name} profile. Each profile has its own tabs, bookmarks, history, logins, settings and extensions, and opens in its own window."));
+        });
+        card(ui, "Your profiles", |ui| {
+            let names = std::iter::once(String::new()).chain(self.profile_names.iter().cloned());
+            for name in names {
+                ui.horizontal(|ui| {
+                    let shown = if name.is_empty() { profiles::DEFAULT_NAME } else { name.as_str() };
+                    let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    browser_badge(ui.painter(), rect.center(), 12.0, shown);
+                    ui.label(RichText::new(shown).size(14.0).color(palette().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if name == current {
+                            hint(ui, "This window");
+                            return;
+                        }
+                        if !name.is_empty() {
+                            let confirming = self.confirm_delete.as_deref() == Some(name.as_str());
+                            let label = if confirming { "Click again to delete for good" } else { "Delete" };
+                            let button = ui.small_button(label);
+                            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label}: {shown}")));
+                            if button.clicked() {
+                                actions.delete_profile = Some(name.clone());
+                            }
+                        }
+                        let open = ui.small_button("Open");
+                        open.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Open {shown}")));
+                        if open.clicked() {
+                            actions.open_profile = Some(name.clone());
+                        }
+                    });
+                });
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let mut text = self.new_profile.clone();
+                let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("New profile name").desired_width(220.0).char_limit(32));
+                if edit.changed() {
+                    actions.profile_text = Some(text);
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                actions.create_profile = ui.add_enabled(!self.new_profile.trim().is_empty(), egui::Button::new("Create and open")).clicked() || enter;
+            });
+            hint(ui, "Deleting a profile removes its bookmarks, history, logins and extensions from this PC. It can't be undone.");
+            if let Some(status) = &self.profile_status {
+                hint(ui, status);
+            }
         });
     }
 
@@ -599,6 +797,16 @@ impl Browser {
         if look(&chosen) != look(&old) {
             self.reload_start_pages();
         }
+        self.permissions.set(chosen.permissions);
+        self.ask_download.set(chosen.ask_download);
+        if chosen.zoom != old.zoom {
+            for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                let _ = unsafe { wry::WebViewExtWindows::controller(view).SetZoomFactor(f64::from(chosen.zoom) / 100.0) };
+            }
+        }
+        if chosen.fahrenheit != old.fahrenheit {
+            self.weather_at = None;
+        }
         // A tool moved to full page can't stay in a panel.
         if let Some(module) = self.open_module.filter(|m| self.layout_of(*m) == crate::modules::Layout::Page) {
             self.open_module = None;
@@ -618,6 +826,9 @@ impl Browser {
 
     fn general_section(&self, ui: &mut Ui, chosen: &mut Settings, actions: &mut Actions) {
         self.updates_card(ui, chosen, actions);
+        card(ui, "Downloads", |ui| {
+            option_row(ui, "Ask where to save each file", "Otherwise files go straight to your Downloads folder.", 46.0, |ui| toggle(ui, &mut chosen.ask_download, "Ask where to save each file"));
+        });
         card(ui, "Default browser", |ui| {
             if self.is_default {
                 hint(ui, "Ferrite is your default browser.");
@@ -724,7 +935,9 @@ impl Browser {
                         SettingsTab::Appearance => self.appearance_section(ui, &mut chosen, &mut actions),
                         SettingsTab::Search => self.search_section(ui, &mut chosen),
                         SettingsTab::Privacy => self.privacy_section(ui, &mut chosen, &mut actions),
-                        SettingsTab::Speed => self.speed_section(ui, &mut chosen),
+                        SettingsTab::Speed => self.speed_section(ui, &mut chosen, &mut actions),
+                        SettingsTab::Media => self.media_section(ui, &mut chosen, &mut actions),
+                        SettingsTab::Profiles => self.profiles_section(ui, &mut actions),
                         SettingsTab::Import => self.import_section(ui, &mut actions),
                         SettingsTab::General => self.general_section(ui, &mut chosen, &mut actions),
                     }
@@ -742,11 +955,61 @@ impl Browser {
         if actions.pick_folder {
             self.add_browser_folder();
         }
+        if let Some(city) = actions.weather_city {
+            self.weather_city = city;
+        }
+        if actions.find_weather {
+            self.find_weather_place();
+        }
+        if actions.list_devices {
+            self.devices_listed = true;
+            self.microphones = media::microphones();
+            self.speakers = media::speakers();
+        }
+        if let Some(devices) = actions.devices {
+            if let Err(e) = devices.save(&self.data) {
+                eprintln!("could not save the sound devices: {e}");
+            }
+            self.media_devices = devices;
+        }
+        if let Some(text) = actions.profile_text {
+            self.new_profile = text;
+        }
+        if actions.create_profile {
+            let name = self.new_profile.trim().to_string();
+            self.profile_status = Some(match profiles::create(&base_folder(), &name).and_then(|()| profiles::launch(&name, &[])) {
+                Ok(()) => {
+                    self.new_profile.clear();
+                    format!("{name} is open in a new window.")
+                }
+                Err(e) => format!("That didn't work: {e}."),
+            });
+            self.profile_names = profiles::list(&base_folder());
+        }
+        if let Some(name) = actions.open_profile {
+            self.profile_status = profiles::launch(&name, &[]).err().map(|e| format!("That didn't work: {e}."));
+        }
+        if let Some(name) = actions.delete_profile {
+            if self.confirm_delete.as_deref() == Some(name.as_str()) {
+                self.confirm_delete = None;
+                self.profile_status = Some(match profiles::delete(&base_folder(), &name) {
+                    Ok(()) => format!("{name} was deleted."),
+                    Err(e) => format!("That didn't work: {e}."),
+                });
+                self.profile_names = profiles::list(&base_folder());
+            } else {
+                self.confirm_delete = Some(name);
+            }
+        }
         if actions.make_default {
             self.default_error = install::offer_as_default().err();
         }
         if actions.check_update {
             self.check_for_updates(true);
+        }
+        if actions.restart {
+            self.relaunch = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if actions.restart_update {
             self.update_restart = true;

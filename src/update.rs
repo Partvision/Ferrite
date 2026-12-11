@@ -141,15 +141,17 @@ fn fetch_bytes(url: &str, path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Called as the browser closes: the verified update installs itself once this process is gone.
-pub fn start_install(folder: &Path, relaunch: bool) {
-    if ready(folder, PUBLIC_KEY).is_some_and(|r| is_newer(&r.version, CURRENT)) {
-        let mut command = Command::new(folder.join(PROGRAM));
-        command.arg(APPLY_ARG).current_dir(folder);
-        if relaunch {
-            command.arg(RELAUNCH_ARG);
-        }
-        let _ = command.spawn();
+/// Starts installing a downloaded update, and says whether one was started.
+pub fn start_install(folder: &Path, relaunch: bool) -> bool {
+    if !ready(folder, PUBLIC_KEY).is_some_and(|r| is_newer(&r.version, CURRENT)) {
+        return false;
     }
+    let mut command = Command::new(folder.join(PROGRAM));
+    command.arg(APPLY_ARG).current_dir(folder);
+    if relaunch {
+        command.arg(RELAUNCH_ARG);
+    }
+    command.spawn().is_ok()
 }
 
 /// Runs in the downloaded copy. On any failure the old version stays and the next close tries again.

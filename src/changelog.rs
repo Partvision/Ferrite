@@ -13,7 +13,24 @@ struct Release {
 }
 
 // Newest first. The top entry must be the version being built.
-const RELEASES: [Release; 4] = [
+const RELEASES: [Release; 5] = [
+    Release {
+        version: "0.5.0",
+        date: "2026-12-11",
+        new: &[
+            "Profiles. Keep separate tabs, bookmarks, history, logins and extensions for each person or use, each in its own window. Create and open them in Settings, Profiles.",
+            "Split view. Right-click another tab and choose Split view with current tab, then add up to four tabs side by side. Click a page to work in it.",
+            "Install any extension. Open its page in the Chrome Web Store or Edge Add-ons and choose Add to Ferrite, or install a .crx file or an unpacked folder from the Extensions tool. Extensions with a popup or options page open from there too.",
+            "Rename bookmarks from their right-click menu or the Bookmarks page, and name tab groups the same way.",
+            "Weather on the new tab page. Choose your city in Settings, Appearance.",
+            "Sound and sites settings: choose your microphone and speakers, turn echo cancellation, noise suppression and automatic volume on or off, and set whether sites may use your microphone, camera, location and notifications.",
+            "Hardware acceleration and smooth scrolling can be turned off, autoplaying sound can be blocked, pages can be zoomed, and Ferrite can ask where to save each download.",
+        ],
+        fixed: &[
+            "Floating panels such as Downloads now drop down in a fixed place under the toolbar and close when you go back to the page, instead of being dragged around.",
+            "Right-click menus on tabs, tab groups and bookmarks are no longer hidden behind the page.",
+        ],
+    },
     Release {
         version: "0.4.5",
         date: "2026-11-24",

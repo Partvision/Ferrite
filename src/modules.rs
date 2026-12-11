@@ -1,10 +1,11 @@
 //! Tools such as Downloads or History, each shown as a floating panel, a docked sidebar or a full page.
 //! Web pages are drawn by the engine in their own window, which nothing can be painted over, so a
 //! floating panel is a small borderless window of its own, owned by Ferrite's so it stays above it.
+//! Like a menu, it has a fixed size and drops down from the top right of the page.
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WidgetInfo, pos2, vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportId, WidgetInfo, pos2, vec2};
 use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2BrowserExtension,
     ProfileGetBrowserExtensionsCompletedHandler, take_pwstr,
@@ -22,9 +23,9 @@ use windows::{
 };
 
 use crate::{
-    Browser, bookmarks_page, download_row, groups, history::History, icon_button, page_column, palette,
+    Browser, bookmarks_page, menu, download_row, groups, history::History, icon_button, page_column, palette,
     passwords::PROTON_PASS,
-    profile, resize_edges,
+    profile,
     settings::{self, ACCENTS, BASES, DENSITIES},
 };
 
@@ -82,6 +83,14 @@ pub struct ExtensionRow {
     id: String,
     name: String,
     enabled: bool,
+    popup: Option<String>,
+    options: Option<String>,
+}
+
+impl ExtensionRow {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 enum HeaderAction {
@@ -193,22 +202,11 @@ impl Browser {
         }
     }
 
-    fn module_header(&mut self, ui: &mut Ui, module: Module, floating: bool) -> Option<HeaderAction> {
+    fn module_header(&mut self, ui: &mut Ui, module: Module) -> Option<HeaderAction> {
         let p = palette();
-        if floating {
-            // The grip and title move the panel.
-            let (grip, response) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::click_and_drag());
-            ui.painter().rect_filled(Rect::from_center_size(grip.center(), vec2(36.0, 4.0)), 2, p.accent.lerp_to_gamma(p.accent2, 0.5).gamma_multiply(0.7));
-            if response.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-        }
         let mut action = None;
         ui.horizontal(|ui| {
-            let title = ui.add(egui::Label::new(egui::RichText::new(module.title()).size(17.0).strong().color(p.text)).sense(Sense::click_and_drag()));
-            if floating && title.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            ui.label(egui::RichText::new(module.title()).size(17.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (close, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                 if icon_button(ui, close, crate::Icon::CloseWindow, &format!("Close {}", module.title()), true).clicked() {
@@ -224,7 +222,8 @@ impl Browser {
 
     /// The tool with its title bar, as shown in the floating panel or the sidebar.
     fn module_panel(&mut self, ui: &mut Ui, module: Module, frame: &eframe::Frame, floating: bool) {
-        let action = self.module_header(ui, module, floating);
+        let _ = floating;
+        let action = self.module_header(ui, module);
         ui.add_space(4.0);
         ui.separator();
         egui::ScrollArea::vertical().id_salt(("module", module.key())).auto_shrink(false).show(ui, |ui| self.module_body(ui, module, frame));
@@ -277,16 +276,11 @@ impl Browser {
             .show(ui, |ui| self.module_panel(ui, module, frame, false));
     }
 
+    /// Where the panel drops down: under the toolbar at the right, a fixed size like a menu, never moved by hand.
     fn panel_rect(&self, main: Rect) -> [f32; 4] {
-        match self.settings.panel_rect {
-            Some([x, y, w, h]) => {
-                // Keep at least part of it over the window, so it can always be found again.
-                let x = f32::from(x).clamp(80.0 - f32::from(w), main.width() - 80.0);
-                let y = f32::from(y).clamp(0.0, (main.height() - 60.0).max(0.0));
-                [x, y, f32::from(w), f32::from(h)]
-            }
-            None => [main.width() - 392.0, 92.0 * settings::density(), 380.0, 460.0_f32.min(main.height() - 110.0).max(260.0)],
-        }
+        let top = if self.page_rect.is_positive() { self.page_rect.top() } else { 84.0 * settings::density() };
+        let (w, h) = (380.0_f32.min(main.width() - 24.0), 480.0_f32.min(main.height() - top - 16.0).max(240.0));
+        [main.width() - w - 12.0, top + 4.0, w, h]
     }
 
     pub(crate) fn floating_panel(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -310,11 +304,9 @@ impl Browser {
             .with_decorations(false)
             .with_transparent(true)
             .with_taskbar(false)
-            .with_resizable(true)
-            .with_min_inner_size([280.0, 240.0])
+            .with_resizable(false)
             .with_position(main.min + vec2(x, y))
             .with_inner_size([w, h]);
-        let window_moved = self.panel_anchor.is_some_and(|anchor| anchor != main.min);
         self.panel_anchor = Some(main.min);
         ctx.show_viewport_immediate(ViewportId::from_hash_of(PANEL_TITLE), builder, |ui, _| {
             let blur = self.settings.panel_blur;
@@ -324,14 +316,6 @@ impl Browser {
                 style_panel(panel, self.hwnd, blur);
                 self.panel_styled = Some(blur);
             }
-            // A drag or resize by the person is remembered, but not a move that only followed the window.
-            if !window_moved && let Some(now) = ui.input(|i| i.viewport().inner_rect) {
-                let shown = [now.min.x - main.min.x, now.min.y - main.min.y, now.width(), now.height()];
-                if shown.iter().zip([x, y, w, h]).any(|(a, b)| (a - b).abs() > 2.0) {
-                    self.settings.panel_rect = Some(shown.map(|v| v.round().clamp(-30000.0, 30000.0) as i16));
-                    self.settings_dirty = true;
-                }
-            }
             let p = palette();
             let alpha = (f32::from(self.settings.panel_opacity) / 100.0 * 255.0) as u8;
             let fill = Color32::from_rgba_unmultiplied(p.bar.r(), p.bar.g(), p.bar.b(), alpha);
@@ -339,7 +323,6 @@ impl Browser {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, p.hover)).corner_radius(corner).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 12 }))
                 .show(ui, |ui| self.module_panel(ui, module, frame, true));
-            resize_edges(ui.ctx());
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
                 self.open_module = None;
             }
@@ -376,24 +359,26 @@ impl Browser {
         if response.clicked() {
             *chosen = Some((entry.url.clone(), BookmarkAction::Open));
         }
-        response.context_menu(|ui| {
-            if ui.button("Open in new tab").clicked() {
-                *chosen = Some((entry.url.clone(), BookmarkAction::NewTab));
+        if response.secondary_clicked() {
+            let mut targets: Vec<String> = folders.iter().filter(|f| **f != entry.folder).cloned().collect();
+            if !entry.folder.is_empty() {
+                targets.push(String::new());
             }
-            ui.menu_button("Move to folder", |ui| {
-                for folder in folders.iter().filter(|f| **f != entry.folder) {
-                    if ui.button(folder).clicked() {
-                        *chosen = Some((entry.url.clone(), BookmarkAction::Move(folder.clone())));
-                    }
-                }
-                if !entry.folder.is_empty() && ui.button("No folder").clicked() {
-                    *chosen = Some((entry.url.clone(), BookmarkAction::Move(String::new())));
-                }
-            });
-            if ui.button("Delete bookmark").clicked() {
-                *chosen = Some((entry.url.clone(), BookmarkAction::Delete));
+            let moves = targets.iter().map(|f| menu::action(if f.is_empty() { "No folder" } else { f.as_str() })).collect::<Vec<_>>();
+            let mut items = vec![menu::action("Open in new tab"), menu::action("Rename...")];
+            if !moves.is_empty() {
+                items.push(menu::Item::Sub("Move to folder".into(), moves));
             }
-        });
+            items.push(menu::action("Delete bookmark"));
+            let url = entry.url.clone();
+            *chosen = match menu::show(self.hwnd, &items) {
+                Some(0) => Some((url, BookmarkAction::NewTab)),
+                Some(1) => Some((url, BookmarkAction::Rename(entry.title.clone()))),
+                Some(n) if n - 2 < targets.len() => Some((url, BookmarkAction::Move(targets[n - 2].clone()))),
+                Some(_) => Some((url, BookmarkAction::Delete)),
+                None => chosen.take(),
+            };
+        }
     }
 
     fn bookmarks_body(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -438,6 +423,7 @@ impl Browser {
             Some((url, BookmarkAction::NewTab)) if crate::allowed(&url) => self.open_tab(frame, &url),
             Some((url, BookmarkAction::Move(folder))) => self.move_bookmarks(&HashSet::from([url]), &folder),
             Some((url, BookmarkAction::Delete)) => self.delete_bookmarks(&HashSet::from([url])),
+            Some((url, BookmarkAction::Rename(title))) => self.renaming = Some((crate::Rename::Bookmark(url), title)),
             _ => {}
         }
         if manage {
@@ -594,9 +580,10 @@ impl Browser {
 
     pub(crate) fn refresh_extensions(&self) {
         let Some(view) = self.view() else { return };
-        let (rows, ctx) = (self.extension_rows.clone(), self.bus.ctx.clone());
+        let (rows, ctx, root) = (self.extension_rows.clone(), self.bus.ctx.clone(), self.extensions.clone());
         let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
             let mut found = Vec::new();
+            let mut ids = Vec::new();
             if let (true, Some(list)) = (result.is_ok(), list) {
                 let mut count = 0;
                 unsafe {
@@ -606,16 +593,19 @@ impl Browser {
                         let _ = extension.Id(&mut id);
                         let _ = extension.Name(&mut name);
                         let _ = extension.IsEnabled(&mut enabled);
-                        let name = take_pwstr(name);
+                        let (name, id) = (take_pwstr(name), take_pwstr(id));
+                        ids.push(id.clone());
                         // The engine's own parts (PDF viewer, clipboard) would break if removed.
                         // shortcut: recognised by name, an engine flag for built-ins would be exact.
                         if !name.starts_with("Microsoft ") {
-                            found.push(ExtensionRow { id: take_pwstr(id), name, enabled: enabled.as_bool(), extension });
+                            let (popup, options) = crate::extensions::pages(&root, &id);
+                            found.push(ExtensionRow { id, name, enabled: enabled.as_bool(), extension, popup, options });
                         }
                     }
                 }
             }
             found.sort_by_key(|row| row.name.to_lowercase());
+            crate::extensions::set_installed(ids);
             *rows.borrow_mut() = found;
             ctx.request_repaint();
             Ok(())
@@ -625,9 +615,29 @@ impl Browser {
 
     fn extensions_body(&mut self, ui: &mut Ui) {
         let p = palette();
-        let (mut toggled, mut removed) = (None, None);
+        let (mut toggled, mut removed, mut open) = (None, None, None);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.extension_busy, egui::Button::new("Get extensions")).on_hover_text("Opens the Chrome Web Store. On an extension's page, choose Add to Ferrite.").clicked() {
+                open = Some(Err("https://chromewebstore.google.com/category/extensions".to_string()));
+            }
+            if ui.add_enabled(!self.extension_busy, egui::Button::new("Install .crx file")).clicked() {
+                open = Some(Ok(1));
+            }
+            if ui.add_enabled(!self.extension_busy, egui::Button::new("Load unpacked")).on_hover_text("For extensions you're developing").clicked() {
+                open = Some(Ok(2));
+            }
+        });
+        if self.extension_busy {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(egui::RichText::new("Adding the extension...").color(p.muted));
+            });
+        } else if let Some(status) = &self.extension_status {
+            ui.label(egui::RichText::new(status).size(12.5).color(p.muted));
+        }
+        ui.add_space(8.0);
         if self.extension_rows.borrow().is_empty() {
-            ui.label(egui::RichText::new("No extensions are installed. Proton Pass is added with the key button in the toolbar.").color(p.muted));
+            ui.label(egui::RichText::new("No extensions are installed yet. Proton Pass is added with the key button in the toolbar.").color(p.muted));
         }
         for (index, row) in self.extension_rows.borrow().iter().enumerate() {
             let blocker = row.name.contains("uBlock Origin Lite");
@@ -650,6 +660,16 @@ impl Browser {
                         if !blocker && ui.small_button("Remove").clicked() {
                             removed = Some(index);
                         }
+                        if let Some(url) = row.options.as_ref().filter(|_| row.enabled)
+                            && ui.small_button("Options").clicked()
+                        {
+                            self.bus.send(crate::Msg::OpenTab(url.clone()));
+                        }
+                        if let Some(url) = row.popup.as_ref().filter(|_| row.enabled)
+                            && ui.small_button("Open").clicked()
+                        {
+                            self.bus.send(crate::Msg::OpenPopup(url.clone()));
+                        }
                         let mut on = row.enabled;
                         if ui.add_enabled(!blocker, egui::Checkbox::new(&mut on, "On")).changed() {
                             toggled = Some((index, on));
@@ -658,6 +678,12 @@ impl Browser {
                 });
             });
             ui.add_space(6.0);
+        }
+        match open {
+            Some(Err(url)) => self.bus.send(crate::Msg::OpenTab(url)),
+            Some(Ok(1)) => self.install_extension_file(),
+            Some(Ok(_)) => self.load_unpacked_extension(),
+            None => {}
         }
         if let Some((index, on)) = toggled {
             if let Some(row) = self.extension_rows.borrow_mut().get_mut(index) {
@@ -687,4 +713,5 @@ enum BookmarkAction {
     NewTab,
     Move(String),
     Delete,
+    Rename(String),
 }

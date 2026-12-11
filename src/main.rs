@@ -5,6 +5,7 @@ mod bookmarks_page;
 mod changelog;
 mod dialogs;
 mod downloads;
+mod extensions;
 mod groups;
 mod history;
 mod icons;
@@ -12,13 +13,17 @@ mod importer;
 mod install;
 mod instance;
 mod logo;
+mod media;
+mod menu;
 mod modules;
 mod password_import;
 mod passwords;
+mod profiles;
 mod saved;
 mod settings;
 mod settings_ui;
 mod update;
+mod weather;
 
 use std::{
     borrow::Cow,
@@ -53,6 +58,9 @@ use webview2_com::{
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
@@ -64,7 +72,7 @@ use webview2_com::{
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19,
         ICoreWebView2_22, ICoreWebView2BrowserExtension, ICoreWebView2Profile2, ICoreWebView2Profile7,
     },
-    ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler, TrySuspendCompletedHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler, TrySuspendCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler,
     SourceChangedEventHandler, WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
     take_pwstr,
@@ -109,8 +117,6 @@ const CLOCK_SCRIPT: &str = "const t=document.getElementById('time'),g=document.g
 const MAX_WALLPAPER: u64 = 15 * 1024 * 1024;
 const PRELOAD_SCRIPT: &str = include_str!("preload.js");
 const SLEEP_AFTER: Duration = Duration::from_secs(60);
-// Replaces wry's default flags, which would turn the engine's SmartScreen protection off.
-const ENGINE_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
 const SHOT_ENGINE_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion";
 
 const CLOSE_RED: Color32 = Color32::from_rgb(196, 43, 28);
@@ -126,7 +132,7 @@ const SUGGESTION_ROW: f32 = 36.0;
 
 fn main() -> eframe::Result {
     let (mut shot_path, mut start_url, mut uninstall) = (None, None, false);
-    let (mut apply_update, mut relaunch) = (false, false);
+    let (mut apply_update, mut relaunch, mut restarted) = (false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -141,13 +147,26 @@ fn main() -> eframe::Result {
             apply_update = true;
         } else if arg == update::RELAUNCH_ARG {
             relaunch = true;
+        } else if arg == profiles::PROFILE_ARG {
+            match args.next().filter(|name| profiles::valid_name(name)) {
+                Some(name) => drop(PROFILE.set(name)),
+                None => {
+                    eprintln!("{} needs a profile name", profiles::PROFILE_ARG);
+                    std::process::exit(2);
+                }
+            }
+        } else if arg == profiles::RESTARTED_ARG {
+            restarted = true;
         } else {
             start_url = Some(to_url(&arg));
         }
     }
     if apply_update {
-        update::finish(&data_folder(), relaunch);
+        update::finish(&base_folder(), relaunch);
         return Ok(());
+    }
+    if restarted {
+        profiles::wait_for_exit(&data_folder());
     }
     if uninstall || (shot_path.is_none() && install::is_setup_program()) {
         return install::run_setup(uninstall);
@@ -182,8 +201,19 @@ fn main() -> eframe::Result {
     )
 }
 
-fn data_folder() -> PathBuf {
+/// The profile this window runs as; empty for the default one, whose data stays where it always was.
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn profile_name() -> &'static str {
+    PROFILE.get().map_or("", String::as_str)
+}
+
+fn base_folder() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join(APP_NAME)
+}
+
+fn data_folder() -> PathBuf {
+    profiles::folder(&base_folder(), profile_name())
 }
 
 /// Turns what was typed into the address bar into a web address or a search.
@@ -221,7 +251,7 @@ fn to_url(input: &str) -> String {
 /// Web pages may only lead to web pages, never to local files or other apps.
 fn allowed(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    ["http://", "https://", "about:", "blob:"].iter().any(|p| lower.starts_with(p)) || PROTON_PASS.owns(url)
+    ["http://", "https://", "about:", "blob:"].iter().any(|p| lower.starts_with(p)) || PROTON_PASS.owns(url) || extensions::is_extension_page(url)
 }
 
 fn shown_url(url: &str) -> &str {
@@ -306,6 +336,21 @@ enum Msg {
     Update(update::Status),
     Icon(String, egui::TextureHandle),
     ExtensionsChanged,
+    /// A page in split view took keyboard focus.
+    Focused(u64),
+    ExtensionUnpacked(Result<PathBuf, String>),
+    ExtensionAdded(Result<String, String>),
+    WeatherPlace(Result<weather::Place, String>),
+    WeatherReady,
+    /// Shows an extension's popup in the panel beside the toolbar.
+    OpenPopup(String),
+}
+
+/// What the rename bar is renaming.
+#[derive(Clone, PartialEq)]
+enum Rename {
+    Bookmark(String),
+    Group(u64),
 }
 
 /// Converted logins waiting for Proton Pass's import screen to be ready.
@@ -355,6 +400,8 @@ struct Tab {
     asleep: bool,
     preload_added: bool,
     group: Option<u64>,
+    /// Whether its page is on screen right now; kept in step by `sync_views`.
+    shown: bool,
 }
 
 impl Tab {
@@ -392,7 +439,7 @@ struct Browser {
     focus_address: bool,
     editing: bool,
     page_px: WebRect,
-    page_key: [i32; 4],
+    page_key: Vec<(u64, [i32; 4])>,
     page_rect: Rect,
     start_url: Option<String>,
     shot: Option<Shot>,
@@ -474,6 +521,29 @@ struct Browser {
     look_status: Option<String>,
     panel_frames: u8,
     screen_reader: bool,
+    /// The engine's start flags, fixed for the whole run because every tab must share them.
+    engine_flags: String,
+    media_devices: media::Devices,
+    permissions: Rc<Cell<[u8; 4]>>,
+    ask_download: Rc<Cell<bool>>,
+    owner: Rc<Cell<isize>>,
+    relaunch: bool,
+    renaming: Option<(Rename, String)>,
+    /// Tabs shown side by side, by id; two to four, or none.
+    split: Vec<u64>,
+    profile_names: Vec<String>,
+    new_profile: String,
+    profile_status: Option<String>,
+    confirm_delete: Option<String>,
+    weather_city: String,
+    weather_status: Option<String>,
+    weather_busy: bool,
+    weather_at: Option<Instant>,
+    microphones: Vec<String>,
+    speakers: Vec<String>,
+    devices_listed: bool,
+    extension_status: Option<String>,
+    extension_busy: bool,
 }
 
 impl Browser {
@@ -514,7 +584,11 @@ impl Browser {
         if !animations_enabled() {
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
         }
-        let update_allowed = session_lock.is_some() && shot.is_none() && install::is_installed();
+        // Updates are fetched and installed by the default profile only; every profile runs the same program.
+        let update_allowed = session_lock.is_some() && shot.is_none() && install::is_installed() && profile_name().is_empty();
+        let engine_flags = if shot.is_some() { SHOT_ENGINE_ARGS.to_string() } else { settings.engine_args() };
+        let media_devices = media::Devices::load(&data);
+        let weather_city = weather::load_place(&data).map(|p| p.name).unwrap_or_default();
         Self {
             bus,
             rx,
@@ -526,7 +600,7 @@ impl Browser {
             focus_address: false,
             editing: false,
             page_px: web_rect(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 1.0),
-            page_key: [0; 4],
+            page_key: Vec::new(),
             page_rect: Rect::NOTHING,
             start_url,
             shot: shot.map(|path| Shot { path, frames: 0, asked: false, preview: None }),
@@ -606,6 +680,27 @@ impl Browser {
             look_status: None,
             panel_frames: 0,
             screen_reader: screen_reader_running(),
+            engine_flags,
+            media_devices,
+            permissions: Rc::new(Cell::new(settings.permissions)),
+            ask_download: Rc::new(Cell::new(settings.ask_download)),
+            owner: Rc::new(Cell::new(0)),
+            relaunch: false,
+            renaming: None,
+            split: Vec::new(),
+            profile_names: Vec::new(),
+            new_profile: String::new(),
+            profile_status: None,
+            confirm_delete: None,
+            weather_city,
+            weather_status: None,
+            weather_busy: false,
+            weather_at: None,
+            microphones: Vec::new(),
+            speakers: Vec::new(),
+            devices_listed: false,
+            extension_status: None,
+            extension_busy: false,
         }
     }
 
@@ -695,9 +790,6 @@ impl Browser {
             Ok(view) => {
                 self.close_panel();
                 self.leave_fullscreen();
-                if let Some(old) = self.view() {
-                    rest(old, true);
-                }
                 self.tabs.push(Tab {
                     id,
                     view: Some(view),
@@ -712,6 +804,7 @@ impl Browser {
                     asleep: false,
                     preload_added: false,
                     group: None,
+                    shown: true,
                 });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
@@ -741,6 +834,7 @@ impl Browser {
                 can_back: false,
                 can_forward: false,
                 crashed_at: None,
+                shown: false,
             });
         }
         self.next_group = groups.iter().map(|g| g.id + 1).max().unwrap_or(1);
@@ -763,6 +857,7 @@ impl Browser {
             Ok(view) => {
                 self.tabs[index].view = Some(view);
                 self.tabs[index].loading = true;
+                self.tabs[index].shown = self.intro.is_none();
             }
             Err(e) => self.error = Some(engine_error(&e)),
         }
@@ -944,10 +1039,10 @@ impl Browser {
 
     // Sleeping keeps the page's state, unlike closing it, and it wakes the moment it's shown.
     fn sleep_background_tabs(&mut self, ctx: &egui::Context) {
-        let (active, enabled) = (self.active, self.settings.sleep_tabs);
+        let (shown, enabled) = (self.shown_tabs(), self.settings.sleep_tabs);
         let mut waiting = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let Some(view) = tab.view.as_ref().filter(|_| index != active) else {
+            let Some(view) = tab.view.as_ref().filter(|_| !shown.contains(&index)) else {
                 tab.hidden_since = None;
                 tab.asleep = false;
                 continue;
@@ -1025,8 +1120,10 @@ impl Browser {
         let engine_args = self.engine_args();
         let main_url = Rc::new(RefCell::new(String::new()));
         let navigating = main_url.clone();
+        let media_script = media::page_script(&self.settings, &self.media_devices).unwrap_or_default();
         let view = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_url(url)
+            .with_initialization_script(media_script)
             .with_bounds(self.page_px)
             .with_visible(self.intro.is_none())
             .with_focused(false)
@@ -1059,9 +1156,19 @@ impl Browser {
             .map_err(|e| e.to_string())?;
 
         let (key_bus, history_bus, source_bus) = (self.bus.clone(), self.bus.clone(), self.bus.clone());
-        let (full_bus, crash_bus) = (self.bus.clone(), self.bus.clone());
+        let (full_bus, crash_bus, focus_bus) = (self.bus.clone(), self.bus.clone(), self.bus.clone());
         let mut token = Default::default();
         unsafe {
+            let _ = view.controller().SetZoomFactor(f64::from(self.settings.zoom) / 100.0);
+            view.controller()
+                .add_GotFocus(
+                    &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                        focus_bus.send(Msg::Focused(id));
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
             // Keys pressed inside a page never reach the window, so the shortcuts are caught here.
             view.controller()
                 .add_AcceleratorKeyPressed(
@@ -1135,8 +1242,34 @@ impl Browser {
                 )
                 .map_err(|e| e.to_string())?;
 
+            let choices = self.permissions.clone();
+            engine
+                .add_PermissionRequested(
+                    &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                        args.PermissionKind(&mut kind)?;
+                        let slot = match kind {
+                            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => 0,
+                            COREWEBVIEW2_PERMISSION_KIND_CAMERA => 1,
+                            COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => 2,
+                            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => 3,
+                            _ => return Ok(()),
+                        };
+                        // "Ask" leaves the engine's own prompt in place.
+                        match choices.get()[slot] {
+                            1 => args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?,
+                            2 => args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?,
+                            _ => {}
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
             if let Ok(engine) = engine.cast::<ICoreWebView2_4>() {
                 let (list, dirty, ctx) = (self.downloads.clone(), self.downloads_dirty.clone(), self.bus.ctx.clone());
+                let (ask, owner) = (self.ask_download.clone(), self.owner.clone());
                 engine
                     .add_DownloadStarting(
                         &DownloadStartingEventHandler::create(Box::new(move |_, args| {
@@ -1144,7 +1277,24 @@ impl Browser {
                             args.SetHandled(true)?;
                             let mut path = PWSTR::null();
                             args.ResultFilePath(&mut path)?;
-                            downloads::track(&list, &dirty, &ctx, args.DownloadOperation()?, take_pwstr(path));
+                            let mut path = take_pwstr(path);
+                            if ask.get() {
+                                let suggested = std::path::Path::new(&path);
+                                let name = suggested.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let extension = suggested.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                                let window = (owner.get() != 0).then(|| HWND(owner.get() as _));
+                                match dialogs::save(window, "Save download as", ("All files", "*.*"), &name, &extension) {
+                                    Some(chosen) => {
+                                        path = chosen.to_string_lossy().into_owned();
+                                        args.SetResultFilePath(&HSTRING::from(path.as_str()))?;
+                                    }
+                                    None => {
+                                        args.SetCancel(true)?;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            downloads::track(&list, &dirty, &ctx, args.DownloadOperation()?, path);
                             Ok(())
                         })),
                         &mut token,
@@ -1223,17 +1373,68 @@ impl Browser {
         self.close_page();
         self.close_panel();
         self.leave_fullscreen();
-        if let Some(view) = self.view() {
-            rest(view, true);
-        }
         self.active = index;
         self.wake(frame, index);
-        if let Some(view) = self.view() {
-            let _ = view.set_bounds(self.page_px);
-            rest(view, false);
-        }
         self.editing = false;
         self.session_dirty = true;
+    }
+
+    /// Whether the tab is on screen in split view next to the one being looked at.
+    fn split_shown(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| self.split.contains(&t.id))
+    }
+
+    /// The tabs whose pages belong on screen: the split view's, in its order, or the active one.
+    fn shown_tabs(&self) -> Vec<usize> {
+        if self.split_shown() {
+            self.split.iter().filter_map(|id| self.tabs.iter().position(|t| t.id == *id)).collect()
+        } else if self.active < self.tabs.len() {
+            vec![self.active]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Shows the pages that belong on screen and puts the others to rest, once per frame.
+    fn sync_views(&mut self, frame: &eframe::Frame) {
+        let shown = self.shown_tabs();
+        for &index in &shown {
+            self.wake(frame, index);
+        }
+        let hidden = self.page.is_some() || self.intro.is_some();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(view) = &tab.view else { continue };
+            let wanted = !hidden && shown.contains(&index);
+            if wanted == tab.shown {
+                continue;
+            }
+            tab.shown = wanted;
+            if wanted {
+                rest(view, false);
+            } else if shown.contains(&index) {
+                // Only covered by a full page or the intro: keep it fully awake.
+                let _ = view.set_visible(false);
+            } else {
+                rest(view, true);
+            }
+        }
+    }
+
+    pub(crate) fn run_split_action(&mut self, index: usize, action: groups::SplitAction) {
+        let Some(id) = self.tabs.get(index).map(|t| t.id) else { return };
+        let active = self.tabs[self.active].id;
+        match action {
+            groups::SplitAction::With => self.split = vec![active, id],
+            groups::SplitAction::Add if self.split.len() < 4 && !self.split.contains(&id) => self.split.push(id),
+            groups::SplitAction::Remove => self.split.retain(|t| *t != id),
+            groups::SplitAction::Exit => self.split.clear(),
+            groups::SplitAction::Add => {}
+        }
+        if self.split.len() < 2 {
+            self.split.clear();
+        }
+        self.close_page();
+        self.close_panel();
     }
 
     fn close(&mut self, index: usize, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -1246,6 +1447,7 @@ impl Browser {
             self.close_page();
         }
         let closed = self.tabs.remove(index);
+        let closed_id = closed.id;
         self.prune_groups();
         if !closed.url.starts_with(HOME) {
             self.closed.push(Entry::new(closed.url, closed.title));
@@ -1256,14 +1458,14 @@ impl Browser {
         if index < self.active || self.active >= self.tabs.len() {
             self.active -= 1;
         }
+        self.split.retain(|id| *id != closed_id);
+        if self.split.len() < 2 {
+            self.split.clear();
+        }
         if was_active {
             self.close_panel();
             self.set_fullscreen(false);
             self.wake(frame, self.active);
-            if let Some(view) = self.view() {
-                let _ = view.set_bounds(self.page_px);
-                rest(view, false);
-            }
             self.editing = false;
         }
         self.session_dirty = true;
@@ -1380,6 +1582,8 @@ impl Browser {
         self.confirm_clear = false;
         match page {
             Module::Settings => {
+                self.profile_names = profiles::list(&base_folder());
+                self.confirm_delete = None;
                 self.sources_scanned = false;
                 self.is_default = install::is_default();
             }
@@ -1395,9 +1599,6 @@ impl Browser {
             self.open_module = None;
         }
         self.page = Some(page);
-        if let Some(view) = self.view() {
-            let _ = view.set_visible(false);
-        }
     }
 
     fn toggle_page(&mut self, page: Module) {
@@ -1411,9 +1612,6 @@ impl Browser {
     fn close_page(&mut self) {
         if self.page.take().is_none() {
             return;
-        }
-        if let Some(view) = self.view() {
-            let _ = view.set_visible(true);
         }
         self.save_settings();
     }
@@ -1434,8 +1632,8 @@ impl Browser {
         }
     }
 
-    fn engine_args(&self) -> &'static str {
-        if self.shot.is_some() { SHOT_ENGINE_ARGS } else { ENGINE_ARGS }
+    fn engine_args(&self) -> String {
+        self.engine_flags.clone()
     }
 
     fn check_for_pass(&self) {
@@ -1486,6 +1684,163 @@ impl Browser {
         }
     }
 
+    /// Downloads and adds the extension whose store page is open.
+    fn install_store_extension(&mut self, store: extensions::Store, id: String) {
+        if self.extension_busy || self.session_lock.is_none() || self.shot.is_some() {
+            return;
+        }
+        self.extension_busy = true;
+        self.extension_status = None;
+        let (bus, root) = (self.bus.clone(), self.extensions.clone());
+        std::thread::spawn(move || bus.send(Msg::ExtensionUnpacked(extensions::install_from_store(store, &id, &root))));
+    }
+
+    pub(crate) fn install_extension_file(&mut self) {
+        let Some(path) = dialogs::open(self.hwnd, "Choose an extension package", ("Extension packages", "*.crx")) else { return };
+        self.extension_busy = true;
+        self.extension_status = None;
+        let (bus, root) = (self.bus.clone(), self.extensions.clone());
+        std::thread::spawn(move || bus.send(Msg::ExtensionUnpacked(extensions::install_from_file(&path, &root))));
+    }
+
+    pub(crate) fn load_unpacked_extension(&mut self) {
+        let Some(folder) = importer::pick_folder(self.hwnd) else { return };
+        match extensions::check_folder(&folder) {
+            Ok(()) => {
+                self.extension_busy = true;
+                self.extension_status = None;
+                self.add_extension_to_engine(&folder);
+            }
+            Err(e) => self.extension_status = Some(format!("That didn't work: {e}.")),
+        }
+    }
+
+    fn add_extension_to_engine(&mut self, folder: &std::path::Path) {
+        let Some(view) = self.view() else {
+            self.extension_busy = false;
+            return;
+        };
+        let (bus, root, place) = (self.bus.clone(), self.extensions.clone(), folder.to_path_buf());
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, extension| {
+            let added = result.map_err(|e| e.message()).and_then(|()| extension.ok_or_else(|| "the engine didn't load it".to_string())).map(|extension| unsafe {
+                let (mut id, mut name) = (PWSTR::null(), PWSTR::null());
+                let _ = extension.Id(&mut id);
+                let _ = extension.Name(&mut name);
+                let id = take_pwstr(id);
+                extensions::remember_folder(&root, &id, &place);
+                take_pwstr(name)
+            });
+            bus.send(Msg::ExtensionAdded(added));
+            Ok(())
+        }));
+        let path = HSTRING::from(folder);
+        if let Err(e) = profile(view).and_then(|p| unsafe { p.AddBrowserExtension(&path, &handler) }) {
+            self.extension_busy = false;
+            self.extension_status = Some(format!("The extension couldn't be added: {}.", e.message()));
+        }
+    }
+
+    /// The store and id when the page being looked at lists an extension that isn't installed yet.
+    fn store_offer(&self) -> Option<(extensions::Store, String)> {
+        let (store, id) = extensions::store_listing(&self.tabs.get(self.active)?.url)?;
+        let installed = id == PROTON_PASS.id || self.extension_rows.borrow().iter().any(|row| row.id() == id);
+        (!installed || self.extension_busy).then_some((store, id))
+    }
+
+    fn store_bar(&mut self, ui: &mut egui::Ui, store: extensions::Store, id: String) {
+        let p = palette();
+        let title = self.tabs.get(self.active).map(|t| t.title.clone()).unwrap_or_default();
+        let name = title.split(" - ").next().map(str::trim).filter(|n| !n.is_empty() && *n != store.name()).unwrap_or("this extension").to_string();
+        let mut install = false;
+        ui.horizontal_centered(|ui| {
+            if self.extension_busy {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.colored_label(p.text, format!("Adding {name} and checking its publisher's signature..."));
+            } else {
+                install = ui.add(egui::Button::new(egui::RichText::new("Add to Ferrite").color(p.on_accent())).fill(p.accent)).clicked();
+                let text = self.extension_status.clone().unwrap_or_else(|| format!("Ferrite can install {name} from the {}.", store.name()));
+                ui.add(egui::Label::new(egui::RichText::new(text).color(p.text)).truncate());
+            }
+        });
+        if install {
+            self.install_store_extension(store, id);
+        }
+    }
+
+    fn rename_bar(&mut self, ui: &mut egui::Ui) {
+        let p = palette();
+        let Some((target, text)) = &mut self.renaming else { return };
+        let label = match target {
+            Rename::Bookmark(_) => "Rename bookmark",
+            Rename::Group(_) => "Name this tab group",
+        };
+        let (mut save, mut cancel) = (false, false);
+        ui.horizontal_centered(|ui| {
+            ui.colored_label(p.text, label);
+            let edit = ui.add(egui::TextEdit::singleline(text).id_salt("rename").char_limit(120).desired_width(320.0));
+            if !edit.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                edit.request_focus();
+            }
+            save = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            cancel = ui.input(|i| i.key_pressed(Key::Escape));
+            save |= ui.add(egui::Button::new(egui::RichText::new("Save").color(p.on_accent())).fill(p.accent)).clicked();
+            cancel |= ui.button("Cancel").clicked();
+        });
+        if save && let Some((target, text)) = self.renaming.clone() {
+            match target {
+                Rename::Bookmark(url) => self.rename_bookmark(&url, &text),
+                Rename::Group(id) => {
+                    if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                        group.name = text.trim().chars().take(40).collect();
+                        self.session_dirty = true;
+                    }
+                }
+            }
+        }
+        if save || cancel {
+            self.renaming = None;
+        }
+    }
+
+    /// Fetches the start page's weather now and then while the widget is on.
+    fn refresh_weather(&mut self) {
+        if self.weather_busy || self.session_lock.is_none() || self.shot.is_some() || !settings::widget_on("weather") {
+            return;
+        }
+        if self.weather_at.is_some_and(|at| at.elapsed() < weather::REFRESH_EVERY) {
+            return;
+        }
+        self.weather_at = Some(Instant::now());
+        self.bus.ctx.request_repaint_after(weather::REFRESH_EVERY);
+        let Some(place) = weather::load_place(&self.data) else { return };
+        let fahrenheit = self.settings.fahrenheit;
+        if !weather::stale(&self.data, fahrenheit) {
+            return;
+        }
+        self.weather_busy = true;
+        let (bus, data) = (self.bus.clone(), self.data.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = weather::refresh(&data, &place, fahrenheit) {
+                eprintln!("could not get the weather: {e}");
+            }
+            bus.send(Msg::WeatherReady);
+        });
+    }
+
+    pub(crate) fn find_weather_place(&mut self) {
+        let city = self.weather_city.trim().to_string();
+        if city.is_empty() {
+            let _ = weather::save_place(&self.data, None);
+            self.weather_status = Some("Weather place removed.".into());
+            self.reload_start_pages();
+            return;
+        }
+        self.weather_busy = true;
+        self.weather_status = Some(format!("Looking up {city}..."));
+        let (bus, scratch) = (self.bus.clone(), self.data.join("ImportTemp"));
+        std::thread::spawn(move || bus.send(Msg::WeatherPlace(weather::find(&city, &scratch))));
+    }
+
     fn panel_bounds(&self) -> WebRect {
         let size = PANEL_SIZE.min(self.page_rect.size());
         let min = pos2(self.page_rect.right() - size.x, self.page_rect.top());
@@ -1493,11 +1848,12 @@ impl Browser {
     }
 
     // The panel only exists while open, so it holds no memory the rest of the time.
-    fn open_panel(&mut self, frame: &eframe::Frame) {
+    fn open_panel(&mut self, frame: &eframe::Frame, url: &str) {
+        self.close_panel();
         let (bounds, engine_args) = (self.panel_bounds(), self.engine_args());
         let (tab_bus, lost_bus, close_bus) = (self.bus.clone(), self.bus.clone(), self.bus.clone());
         let built = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_url(PROTON_PASS.panel_url())
+            .with_url(url)
             .with_bounds(bounds)
             .with_focused(true)
             .with_background_color(page_background())
@@ -1555,7 +1911,7 @@ impl Browser {
         } else if matches!(self.pass, PassState::Ready) {
             // Pressing the button first takes focus from the panel, which closes it; don't reopen it.
             if ctx.input(|i| i.time) - self.panel_closed_at > 0.4 {
-                self.open_panel(frame);
+                self.open_panel(frame, &PROTON_PASS.panel_url());
             }
         } else {
             self.show_banner = !self.show_banner;
@@ -1692,7 +2048,7 @@ impl Browser {
                 Msg::PassAdded(Ok(())) => {
                     self.pass = PassState::Ready;
                     self.show_banner = false;
-                    self.open_panel(frame);
+                    self.open_panel(frame, &PROTON_PASS.panel_url());
                 }
                 Msg::ClosePanel { refocus_page } => {
                     let was_open = self.panel.is_some();
@@ -1776,6 +2132,60 @@ impl Browser {
                     self.refresh_extensions();
                     self.check_for_pass();
                 }
+                Msg::Focused(id) => {
+                    let in_split = self.split_shown() && self.split.contains(&id);
+                    if let Some(index) = self.tabs.iter().position(|t| t.id == id).filter(|&i| in_split && i != self.active) {
+                        self.active = index;
+                        self.editing = false;
+                        self.session_dirty = true;
+                    }
+                    // Like a menu, a floating panel goes away once the page is used.
+                    if self.open_module.is_some_and(|m| self.layout_of(m) == modules::Layout::Floating) {
+                        self.open_module = None;
+                    }
+                }
+                Msg::ExtensionUnpacked(Ok(folder)) => self.add_extension_to_engine(&folder),
+                Msg::ExtensionUnpacked(Err(e)) | Msg::ExtensionAdded(Err(e)) => {
+                    self.extension_busy = false;
+                    self.extension_status = Some(format!("The extension couldn't be added: {e}."));
+                }
+                Msg::ExtensionAdded(Ok(name)) => {
+                    self.extension_busy = false;
+                    self.extension_status = Some(format!("{name} was added. Find it with the Extensions button."));
+                    self.refresh_extensions();
+                    self.check_for_pass();
+                }
+                Msg::OpenPopup(url) => {
+                    if self.open_module.is_some_and(|m| self.layout_of(m) == modules::Layout::Floating) {
+                        self.open_module = None;
+                    }
+                    self.close_page();
+                    self.open_panel(frame, &url);
+                }
+                Msg::WeatherPlace(result) => {
+                    self.weather_busy = false;
+                    match result {
+                        Ok(place) => {
+                            self.weather_status = match weather::save_place(&self.data, Some(&place)) {
+                                Ok(()) => Some(format!("Showing the weather for {}.", place.name)),
+                                Err(e) => Some(format!("The place couldn't be saved: {e}.")),
+                            };
+                            self.weather_city = place.name;
+                            let mut chosen = self.settings;
+                            if let Some(bit) = settings::WIDGETS.iter().position(|w| w.0 == "weather") {
+                                chosen.widgets |= 1 << bit;
+                            }
+                            self.commit_settings(chosen, ctx);
+                            self.weather_at = None;
+                            self.refresh_weather();
+                        }
+                        Err(e) => self.weather_status = Some(format!("That didn't work: {e}.")),
+                    }
+                }
+                Msg::WeatherReady => {
+                    self.weather_busy = false;
+                    self.reload_start_pages();
+                }
                 Msg::Crashed(id) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         // A page that keeps crashing stays on the engine's error page instead of looping.
@@ -1838,10 +2248,14 @@ impl Browser {
         diamond.add_triangle(0, 1, 2);
         diamond.add_triangle(0, 2, 3);
         painter.add(diamond);
+        let shown_name = match profile_name() {
+            "" => APP_NAME.to_string(),
+            profile => format!("{APP_NAME}  \u{b7}  {profile}"),
+        };
         let name = painter.text(
             pos2(full.left() + 32.0, y),
             egui::Align2::LEFT_CENTER,
-            APP_NAME,
+            shown_name,
             egui::FontId::proportional(13.0),
             if focused { palette().text } else { palette().muted },
         );
@@ -1916,7 +2330,7 @@ impl Browser {
         let mut show_all = icon_button(ui, manage, Icon::List, "All bookmarks (Ctrl+Shift+O)", true).clicked();
         let area = Rect::from_min_max(full.min, pos2(manage.left() - 6.0, full.bottom()));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let (mut open, mut new_tab, mut delete) = (None, None, None);
+        let (mut open, mut new_tab, mut delete, mut rename) = (None, None, None, None);
         egui::ScrollArea::horizontal()
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut bar, |ui| {
@@ -1937,22 +2351,24 @@ impl Browser {
                         if response.clicked() {
                             open = Some(bookmark.url.clone());
                         }
-                        response.context_menu(|ui| {
-                            if ui.button("Open in new tab").clicked() {
-                                new_tab = Some(bookmark.url.clone());
+                        if response.secondary_clicked() {
+                            let items = [menu::action("Open in new tab"), menu::action("Rename..."), menu::action("Delete bookmark"), menu::Item::Separator, menu::action("All bookmarks")];
+                            match menu::show(self.hwnd, &items) {
+                                Some(0) => new_tab = Some(bookmark.url.clone()),
+                                Some(1) => rename = Some((bookmark.url.clone(), bookmark.title.clone())),
+                                Some(2) => delete = Some(bookmark.url.clone()),
+                                Some(3) => show_all = true,
+                                _ => {}
                             }
-                            if ui.button("Delete bookmark").clicked() {
-                                delete = Some(bookmark.url.clone());
-                            }
-                            if ui.button("All bookmarks").clicked() {
-                                show_all = true;
-                            }
-                        });
+                        }
                     }
                 });
             });
         if let Some(url) = delete {
             self.delete_bookmarks(&HashSet::from([url]));
+        }
+        if let Some((url, title)) = rename {
+            self.renaming = Some((Rename::Bookmark(url), title));
         }
         if show_all {
             self.toggle_module(Module::Bookmarks);
@@ -1985,8 +2401,11 @@ impl Browser {
             let y = rect.bottom() - 1.5;
             ui.painter().line_segment([pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)], Stroke::new(2.5, groups::color(group)));
         }
-        let mut action = None;
-        response.context_menu(|ui| action = self.tab_menu(ui, index));
+        let action = if response.secondary_clicked() { self.tab_menu(index) } else { None };
+        if self.split.contains(&tab.id) {
+            // Tabs in split view carry a mark along their top edge.
+            gradient_line(ui.painter(), pos2(rect.left() + 8.0, rect.top() + 1.5), pos2(rect.right() - 8.0, rect.top() + 1.5), 2.0);
+        }
 
         let close_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(18.0));
         let dot = pos2(rect.left() + 13.0, rect.center().y);
@@ -2501,17 +2920,19 @@ impl Browser {
     fn place_page(&mut self, rect: Rect, ppp: f32) {
         self.page_rect = rect;
         self.ppp = ppp;
-        let key = [
-            (rect.min.x * ppp).round() as i32,
-            (rect.min.y * ppp).round() as i32,
-            (rect.width() * ppp).round() as i32,
-            (rect.height() * ppp).round() as i32,
-        ];
-        if key != self.page_key && key[2] > 0 && key[3] > 0 {
+        let shown = self.shown_tabs();
+        let panes = split_panes(rect, shown.len());
+        let px = |r: Rect| [(r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32, (r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
+        let key: Vec<(u64, [i32; 4])> = shown.iter().zip(&panes).map(|(&index, pane)| (self.tabs[index].id, px(*pane))).collect();
+        if key != self.page_key && rect.width() > 0.0 && rect.height() > 0.0 {
             self.page_key = key;
-            self.page_px = web_rect(rect, ppp);
-            if let Some(view) = self.view() {
-                let _ = view.set_bounds(self.page_px);
+            // New and woken pages start at the active pane's place.
+            let active = shown.iter().position(|&i| i == self.active).and_then(|i| panes.get(i)).copied().unwrap_or(rect);
+            self.page_px = web_rect(active, ppp);
+            for (&index, pane) in shown.iter().zip(&panes) {
+                if let Some(view) = &self.tabs[index].view {
+                    let _ = view.set_bounds(web_rect(*pane, ppp));
+                }
             }
             if let Some(panel) = &self.panel {
                 let _ = panel.set_bounds(self.panel_bounds());
@@ -2609,6 +3030,18 @@ impl Browser {
                     });
                 });
         }
+        if self.renaming.is_some() {
+            egui::Panel::top("rename")
+                .exact_size(42.0)
+                .frame(egui::Frame::new().fill(palette().field).inner_margin(egui::Margin::symmetric(14, 0)))
+                .show(ui, |ui| self.rename_bar(ui));
+        }
+        if let Some((store, id)) = self.store_offer() {
+            egui::Panel::top("store")
+                .exact_size(42.0)
+                .frame(egui::Frame::new().fill(palette().field).inner_margin(egui::Margin::symmetric(14, 0)))
+                .show(ui, |ui| self.store_bar(ui, store, id));
+        }
         if self.show_banner {
             egui::Panel::top("passwords")
                 .exact_size(40.0)
@@ -2626,11 +3059,6 @@ impl Browser {
         });
         if t >= 1.0 || skipped {
             self.intro = None;
-            if self.page.is_none()
-                && let Some(view) = self.view()
-            {
-                let _ = view.set_visible(true);
-            }
         } else {
             paint_intro(ctx, t, self.calm_intro);
             ctx.request_repaint();
@@ -2676,8 +3104,14 @@ impl eframe::App for Browser {
         if self.history_dirty {
             self.save_history();
         }
-        if self.update_allowed && (self.settings.auto_update || self.update_restart) {
-            update::start_install(&self.data.join("Updates"), self.update_restart);
+        let updating = self.update_allowed
+            && (self.settings.auto_update || self.update_restart)
+            && update::start_install(&self.data.join("Updates"), self.update_restart || self.relaunch);
+        if self.relaunch
+            && !updating
+            && let Err(e) = profiles::launch(profile_name(), &[profiles::RESTARTED_ARG])
+        {
+            eprintln!("could not restart: {e}");
         }
     }
 
@@ -2693,6 +3127,7 @@ impl eframe::App for Browser {
             self.restore_tabs(frame);
             self.load_icons();
             self.check_for_pass();
+            self.refresh_extensions();
             self.intro = self.intro.map(|_| Instant::now());
             if self.shot.is_none() {
                 self.clean_history();
@@ -2704,7 +3139,9 @@ impl eframe::App for Browser {
         }
         if self.hwnd.is_none() {
             self.hwnd = style_window(frame);
+            self.owner.set(self.hwnd.map_or(0, |h| h.0 as isize));
         }
+        self.refresh_weather();
         self.pump(&ctx, frame);
         self.shortcuts(&ctx, frame);
         if self.session_dirty || self.downloads_dirty.get() {
@@ -2781,13 +3218,25 @@ impl eframe::App for Browser {
             Rect::from_min_size(page.min, vec2(page.width(), self.page_rect.height().max(page.height())))
         };
         self.place_page(page, ctx.pixels_per_point());
+        self.sync_views(frame);
+        let shown = self.shown_tabs();
+        if shown.len() > 1 && self.page.is_none() {
+            // The gap between split pages shows which one the toolbar and keys act on.
+            let panes = split_panes(page, shown.len());
+            if let Some(pane) = shown.iter().position(|&i| i == self.active).and_then(|i| panes.get(i)) {
+                ui.painter().rect_stroke(pane.expand(2.0), 4, Stroke::new(2.0, palette().accent), egui::StrokeKind::Middle);
+            }
+        }
         self.floating_panel(&ctx, frame);
         if !self.fullscreen {
             resize_edges(&ctx);
         }
 
         if let Some(tab) = self.tabs.get(self.active) {
-            let title = format!("{} - {APP_NAME}", tab.title);
+            let title = match profile_name() {
+                "" => format!("{} - {APP_NAME}", tab.title),
+                name => format!("{} - {APP_NAME} ({name})", tab.title),
+            };
             if title != self.title {
                 ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
                 self.title = title;
@@ -2895,6 +3344,25 @@ fn web_rect(rect: Rect, ppp: f32) -> WebRect {
     WebRect {
         position: PhysicalPosition::new((rect.min.x * ppp).round() as i32, (rect.min.y * ppp).round() as i32).into(),
         size: PhysicalSize::new((rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32).into(),
+    }
+}
+
+/// Splits the page area for split view: side by side for two or three pages, a grid of four.
+fn split_panes(rect: Rect, count: usize) -> Vec<Rect> {
+    const GAP: f32 = 6.0;
+    let column = |i: usize, of: usize, r: Rect| {
+        let w = (r.width() - GAP * (of - 1) as f32) / of as f32;
+        Rect::from_min_size(pos2(r.left() + i as f32 * (w + GAP), r.top()), vec2(w, r.height()))
+    };
+    match count {
+        0 | 1 => vec![rect],
+        2 | 3 => (0..count).map(|i| column(i, count, rect)).collect(),
+        _ => {
+            let h = (rect.height() - GAP) / 2.0;
+            let top = Rect::from_min_size(rect.min, vec2(rect.width(), h));
+            let bottom = Rect::from_min_size(pos2(rect.left(), rect.top() + h + GAP), vec2(rect.width(), h));
+            vec![column(0, 2, top), column(1, 2, top), column(0, 2, bottom), column(1, 2, bottom)]
+        }
     }
 }
 
@@ -3154,6 +3622,9 @@ fn start_page(data: &std::path::Path) -> String {
     if settings::widget_on("bookmarks") {
         let marks: Vec<(String, String)> = saved::read(&data.join("Bookmarks.txt")).unwrap_or_default().into_iter().take(8).map(|e| (e.url, e.title)).collect();
         page = page.replace("<!--bookmarks-->", &tiles("Bookmarks", &marks, &icon_folder));
+    }
+    if settings::widget_on("weather") {
+        page = page.replace("<!--weather-->", &weather::widget(data));
     }
     if settings::wallpaper_on() && data.join("Wallpaper.img").is_file() {
         page = page.replacen("<body>", "<body class=\"wallpaper\">", 1);

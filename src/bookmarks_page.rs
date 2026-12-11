@@ -44,6 +44,11 @@ fn restore(list: &mut Vec<Entry>, removed: Vec<(usize, Entry)>) {
     }
 }
 
+/// Bookmarks are saved one per line, so a name must stay on one.
+fn clean_title(title: &str) -> String {
+    title.replace(['\r', '\n', '\t'], " ").trim().to_string()
+}
+
 impl Browser {
     /// Changes the bookmarks file, read fresh so another window's bookmarks are never saved over.
     pub(crate) fn move_bookmarks(&mut self, urls: &HashSet<String>, folder: &str) {
@@ -60,6 +65,12 @@ impl Browser {
         if saved::write(&path, &list).is_ok() {
             self.bookmarks = list;
         }
+    }
+
+    /// Gives a bookmark a new name; an empty name shows the site's address again.
+    pub(crate) fn rename_bookmark(&mut self, url: &str, title: &str) {
+        let title = clean_title(title);
+        self.edit_bookmarks(|list| list.iter_mut().filter(|e| e.url == url).for_each(|e| e.title.clone_from(&title)));
     }
 
     pub(crate) fn delete_bookmarks(&mut self, urls: &HashSet<String>) {
@@ -146,7 +157,7 @@ impl Browser {
             let text = if self.bookmarks.is_empty() { "Pages you bookmark with the star show up here." } else { "Nothing matches that search." };
             ui.label(egui::RichText::new(text).color(p.muted));
         }
-        let (mut open, mut delete_one, mut toggled) = (None, None, None);
+        let (mut open, mut delete_one, mut toggled, mut rename) = (None, None, None, None);
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 44.0, shown.len(), |ui, rows| {
             let width = ui.available_width();
             for slot in rows {
@@ -174,7 +185,7 @@ impl Browser {
                 };
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 ui.painter().image(texture.id(), Rect::from_center_size(pos2(rect.left() + 48.0, rect.center().y), Vec2::splat(16.0)), uv, tint);
-                let text_rect = Rect::from_min_max(pos2(rect.left() + 64.0, rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
+                let text_rect = Rect::from_min_max(pos2(rect.left() + 64.0, rect.top()), pos2(rect.right() - 110.0, rect.bottom()));
                 let painter = ui.painter().with_clip_rect(text_rect.intersect(ui.clip_rect()));
                 painter.text(text_rect.left_top() + vec2(0.0, 5.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), p.text);
                 let place = if entry.folder.is_empty() { entry.url.clone() } else { format!("{}  ·  {}", entry.folder, entry.url) };
@@ -182,6 +193,12 @@ impl Browser {
                 let delete = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
                 if icon_button(ui, delete, Icon::CloseWindow, &format!("Delete bookmark {title} {slot}"), true).clicked() {
                     delete_one = Some(entry.url.clone());
+                }
+                let rename_at = Rect::from_center_size(pos2(rect.right() - 68.0, rect.center().y), vec2(64.0, 24.0));
+                let button = ui.put(rename_at, egui::Button::new("Rename").small());
+                button.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Rename bookmark {title}")));
+                if button.clicked() {
+                    rename = Some((entry.url.clone(), entry.title.clone()));
                 }
             }
         });
@@ -191,6 +208,9 @@ impl Browser {
             } else {
                 self.bookmark_selected.remove(&url);
             }
+        }
+        if let Some((url, title)) = rename {
+            self.renaming = Some((crate::Rename::Bookmark(url), title));
         }
         if let Some(folder) = move_to {
             let urls = self.bookmark_selected.clone();
@@ -241,6 +261,12 @@ mod tests {
         assert!(matches(&list[0], &["recipes".into()]), "search finds the folder name");
         move_into(&mut list, &HashSet::from(["https://a.example/".to_string()]), "");
         assert_eq!(list[0].folder, "");
+    }
+
+    #[test]
+    fn renamed_bookmarks_keep_one_line() {
+        assert_eq!(clean_title(" New\nname\t "), "New name");
+        assert_eq!(name(&Entry::new("https://a.example/", clean_title("  "))), "a.example");
     }
 
     #[test]

@@ -47,12 +47,18 @@
   .icon img { width: 22px; height: 22px; }
   .name { width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: center; }
   ul { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 22px; margin: 28px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 13px; }
+  .weather { display: grid; grid-template-columns: auto auto; align-items: center; column-gap: 10px; margin: -6px 0 22px; padding: 8px 18px;
+    border-radius: calc(var(--radius) + 8px); border: 1px solid var(--line); background: color-mix(in srgb, var(--field) 80%, transparent); }
+  .wicon { font-size: 30px; line-height: 1; }
+  .wtemp { font-size: 30px; font-weight: 300; }
+  .wmeta { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; text-align: center; line-height: 1.45; }
   kbd { padding: 1px 6px; margin-right: 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: 12px "Segoe UI", sans-serif; }
 </style>
 </head>
 <body>
   <div class="mark" aria-hidden="true"></div>
   <!--clock{--><div class="clock"><div id="time"></div><div id="greeting"></div></div><script src="/clock.js"></script><!--}clock-->
+  <!--weather{--><!--weather--><!--}weather-->
   <h1>Ferrite</h1>
   <!--whatsnew{--><a class="news" href="https://ferrite-home.localhost/whats-new" target="_blank">What's new<!--dot--></a><!--}whatsnew-->
   <!--search{--><form action="https://duckduckgo.com/" method="get" role="search">

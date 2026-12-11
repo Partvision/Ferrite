@@ -44,7 +44,7 @@ impl Manager {
 
 /// Downloads, verifies and unpacks the manager, returning the folder the engine should load.
 pub fn install(manager: &Manager, root: &Path) -> Result<PathBuf, String> {
-    let bytes = download(manager, root)?;
+    let bytes = download(manager.id, root)?;
     let zip = verify(&bytes, manager.id)?;
     let folder = root.join(manager.id);
     unpack(zip, &folder)?;
@@ -59,7 +59,7 @@ pub fn stage_update(manager: &Manager, root: &Path) -> Result<(), String> {
         return Ok(());
     }
     let installed = fs::read_to_string(root.join(manager.id).join("manifest.json")).map_err(|e| e.to_string())?;
-    let bytes = download(manager, root)?;
+    let bytes = download(manager.id, root)?;
     let zip = verify(&bytes, manager.id)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| e.to_string())?;
     let mut manifest = String::new();
@@ -109,14 +109,18 @@ fn is_newer(candidate: &str, installed: &str) -> bool {
     matches!((manifest_version(candidate), manifest_version(installed)), (Some(a), Some(b)) if a > b)
 }
 
-fn download(manager: &Manager, root: &Path) -> Result<Vec<u8>, String> {
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let package = root.join(format!("{}.crx", manager.id));
+fn download(id: &str, root: &Path) -> Result<Vec<u8>, String> {
     let url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=157.0&acceptformat=crx3&x=id%3D{}%26installsource%3Dondemand%26uc",
-        manager.id
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=157.0&acceptformat=crx3&x=id%3D{id}%26installsource%3Dondemand%26uc"
     );
-    fetch(&url, &package)?;
+    download_from(&url, id, root)
+}
+
+/// Fetches a package to a scratch file beside the extensions and returns its bytes.
+pub fn download_from(url: &str, id: &str, root: &Path) -> Result<Vec<u8>, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let package = root.join(format!("{id}.crx"));
+    fetch(url, &package)?;
     let bytes = fs::read(&package).map_err(|e| e.to_string());
     let _ = fs::remove_file(&package);
     bytes
@@ -140,7 +144,7 @@ pub fn fetch(url: &str, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unpack(zip: &[u8], folder: &Path) -> Result<(), String> {
+pub fn unpack(zip: &[u8], folder: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| e.to_string())?;
     archive.extract(folder).map_err(|e| e.to_string())?;
     // The store's own bookkeeping folder, which the engine refuses in an unpacked extension.
@@ -149,7 +153,21 @@ fn unpack(zip: &[u8], folder: &Path) -> Result<(), String> {
 }
 
 /// Checks a CRX3 package was signed by the key its extension id comes from, and returns its zip.
-fn verify<'a>(crx: &'a [u8], id: &str) -> Result<&'a [u8], String> {
+pub fn verify<'a>(crx: &'a [u8], id: &str) -> Result<&'a [u8], String> {
+    verify_with_key(crx, id).map(|(zip, _)| zip)
+}
+
+/// The id a package says it is for, read from its signed header; `verify` then checks it.
+pub fn package_id(crx: &[u8]) -> Option<String> {
+    let size = u32::from_le_bytes(crx.get(8..12)?.try_into().ok()?) as usize;
+    let header = crx.get(12..12usize.checked_add(size)?)?;
+    let signed = proto_fields(header)?.into_iter().find(|f| f.0 == 10000)?.1;
+    let id = proto_fields(signed)?.into_iter().find(|f| f.0 == 1)?.1;
+    (crx.get(..8) == Some(b"Cr24\x03\0\0\0")).then(|| id_letters(id))
+}
+
+/// Like `verify`, also returning the publisher's public key, which keeps the store's id when unpacked.
+pub fn verify_with_key<'a>(crx: &'a [u8], id: &str) -> Result<(&'a [u8], &'a [u8]), String> {
     const BAD: &str = "the download is not a valid extension package";
     if crx.get(..8) != Some(b"Cr24\x03\0\0\0") {
         return Err(BAD.into());
@@ -178,7 +196,7 @@ fn verify<'a>(crx: &'a [u8], id: &str) -> Result<&'a [u8], String> {
         let signature = parts.iter().find(|f| f.0 == 2).ok_or(BAD)?.1;
         let hash = sha256(key).ok_or(BAD)?;
         if id_letters(&hash[..16]) == id && rsa_verifies(key, signature, &digest) {
-            return Ok(zip);
+            return Ok((zip, key));
         }
     }
     Err("the package's signature does not match its publisher".into())
