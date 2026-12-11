@@ -363,25 +363,34 @@ impl Browser {
             ui.add_space(8.0);
             ui.add(egui::Slider::new(&mut chosen.radius, 0..=16).text("Corner roundness"));
             ui.add_space(10.0);
-            hint(ui, "Toolbar buttons. Untick to hide one; Up and Down change the order.");
+            hint(ui, "Beside Back and in the address bar. Tip: right-click the toolbar to change these quickly.");
+            ui.horizontal_wrapped(|ui| {
+                for entry in chosen.toolbar.iter_mut().filter(|(tool, _)| tool.fixed()) {
+                    ui.checkbox(&mut entry.1, tool_name(entry.0));
+                }
+            });
+            ui.add_space(8.0);
+            hint(ui, "At the right of the toolbar. Untick to hide one; Up and Down change the order.");
             let mut swap = None;
-            let count = chosen.toolbar.len();
-            for index in 0..count {
+            // Only the reorderable buttons are listed; swaps skip over the fixed ones between them.
+            let movable: Vec<usize> = (0..chosen.toolbar.len()).filter(|&i| !chosen.toolbar[i].0.fixed()).collect();
+            for (place, &index) in movable.iter().enumerate() {
                 let (tool, mut shown) = chosen.toolbar[index];
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut shown, tool_name(tool)).changed() {
                         chosen.toolbar[index].1 = shown;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let down = ui.add_enabled(index + 1 < count, egui::Button::new("Down").small());
-                        down.widget_info(|| WidgetInfo::labeled(Role::Button, index + 1 < count, format!("Move {} down", tool_name(tool))));
+                        let last = place + 1 == movable.len();
+                        let down = ui.add_enabled(!last, egui::Button::new("Down").small());
+                        down.widget_info(|| WidgetInfo::labeled(Role::Button, !last, format!("Move {} down", tool_name(tool))));
                         if down.clicked() {
-                            swap = Some((index, index + 1));
+                            swap = Some((index, movable[place + 1]));
                         }
-                        let up = ui.add_enabled(index > 0, egui::Button::new("Up").small());
-                        up.widget_info(|| WidgetInfo::labeled(Role::Button, index > 0, format!("Move {} up", tool_name(tool))));
+                        let up = ui.add_enabled(place > 0, egui::Button::new("Up").small());
+                        up.widget_info(|| WidgetInfo::labeled(Role::Button, place > 0, format!("Move {} up", tool_name(tool))));
                         if up.clicked() {
-                            swap = Some((index, index - 1));
+                            swap = Some((index, movable[place - 1]));
                         }
                     });
                 });

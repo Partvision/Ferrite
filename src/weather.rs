@@ -106,7 +106,7 @@ fn describe(code: i64) -> (&'static str, &'static str) {
 /// The widget's HTML, from the saved forecast; asks for a place when none is chosen yet.
 pub fn widget(data: &Path) -> String {
     let Some(place) = load_place(data) else {
-        return "<div class=\"weather\"><div class=\"wmeta\">Choose your city for weather in Settings, Appearance.</div></div>".into();
+        return "<div class=\"weather\"><div class=\"wmeta\">Choose your city with Customize, at the bottom right.</div></div>".into();
     };
     let saved = fs::read_to_string(data.join(CACHE_FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     match saved.as_ref().and_then(|v| render(v, &place.name)) {

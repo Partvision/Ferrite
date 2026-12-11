@@ -13,7 +13,23 @@ struct Release {
 }
 
 // Newest first. The top entry must be the version being built.
-const RELEASES: [Release; 5] = [
+const RELEASES: [Release; 6] = [
+    Release {
+        version: "0.6.0",
+        date: "2026-12-11",
+        new: &[
+            "Customize the start page from the page itself: the Customize button at the bottom right turns each widget on or off and sets the weather's city and unit.",
+            "Choose every toolbar button. Forward, Reload, Start page and the bookmark star can be hidden, and new Split view and Copy link buttons can be added. Right-click the toolbar to change them quickly.",
+            "Ferrite says when it has been updated, and when a new version is ready to install, in a note under the toolbar.",
+            "Sharper text in Windows' own font, Segoe UI, with flatter buttons, smoother hover effects and a gentle rise as the start page opens.",
+        ],
+        fixed: &[
+            "Tabs can be dragged again: drag one along the tab strip to move it, onto a group's tab to join that group, or onto a group's label to add it to the group.",
+            "Address bar suggestions drop down over the page instead of pushing the whole page down.",
+            "Right-click menus follow the dark theme instead of always being white.",
+            "Split view marks the page you're working in with a small handle above it, instead of an orange outline.",
+        ],
+    },
     Release {
         version: "0.5.0",
         date: "2026-12-11",
@@ -128,6 +144,14 @@ fn seen_file(data: &Path) -> std::path::PathBuf {
 /// True until this version's changes have been opened once.
 pub fn unseen(data: &Path) -> bool {
     fs::read_to_string(seen_file(data)).map_or(true, |seen| seen.trim() != CURRENT)
+}
+
+/// The version Ferrite was updated from, when this version's changes have not been opened yet.
+/// A new install has no earlier version, so it gets none.
+pub fn updated_from(data: &Path) -> Option<String> {
+    let seen = fs::read_to_string(seen_file(data)).ok()?;
+    let seen = seen.trim();
+    (!seen.is_empty() && seen != CURRENT).then(|| seen.to_string())
 }
 
 pub fn mark_seen(data: &Path) {

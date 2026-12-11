@@ -4,12 +4,13 @@
 use windows::{
     Win32::{
         Foundation::{HWND, POINT},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
         UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
             SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
         },
     },
-    core::HSTRING,
+    core::{HSTRING, PCSTR, w},
 };
 
 pub enum Item {
@@ -54,9 +55,29 @@ fn build(menu: HMENU, items: &[Item], next: &mut u32) {
     }
 }
 
+/// Windows draws its menus light unless the app opts in to dark ones. The switch is only exported by
+/// number from uxtheme.dll (it is what Explorer uses), so it is looked up at run time; on systems
+/// without it the menu simply stays light.
+fn match_theme(dark: bool) {
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemes = unsafe extern "system" fn();
+    unsafe {
+        let Ok(theme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let (Some(set_mode), Some(flush)) = (GetProcAddress(theme, PCSTR(135 as *const u8)), GetProcAddress(theme, PCSTR(136 as *const u8))) else {
+            return;
+        };
+        let set_mode: SetPreferredAppMode = std::mem::transmute(set_mode);
+        let flush: FlushMenuThemes = std::mem::transmute(flush);
+        // 2 forces dark, 3 forces light, whatever the Windows setting.
+        set_mode(if dark { 2 } else { 3 });
+        flush();
+    }
+}
+
 /// Shows the menu at the pointer and returns the chosen action's number (counted from 0), if any.
 pub fn show(owner: Option<HWND>, items: &[Item]) -> Option<usize> {
     let owner = owner?;
+    match_theme(!crate::settings::palette().is_light());
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         build(menu, items, &mut 1);

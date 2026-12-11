@@ -108,6 +108,8 @@ use wry::{
 const APP_NAME: &str = "Ferrite";
 const HOME_SCHEME: &str = "ferrite-home";
 const HOME: &str = "https://ferrite-home.localhost/";
+/// Where the start page's Customize form goes; Ferrite reads it instead of loading it.
+const START_CHOICE: &str = "https://ferrite-home.localhost/customize?";
 const START_PAGE: &str = include_str!("start.html");
 const WHATS_NEW: &str = "https://ferrite-home.localhost/whats-new";
 // Any secure form target, because search engines may redirect to a regional or consent page.
@@ -342,6 +344,8 @@ enum Msg {
     ExtensionAdded(Result<String, String>),
     WeatherPlace(Result<weather::Place, String>),
     WeatherReady,
+    /// The start page's Customize form, as its query.
+    StartChoice(String),
     /// Shows an extension's popup in the panel beside the toolbar.
     OpenPopup(String),
 }
@@ -382,6 +386,48 @@ impl Bus {
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
     }
+}
+
+#[derive(Clone, PartialEq)]
+enum UpdateBanner {
+    /// This version is new since Ferrite last ran.
+    Updated,
+    /// A newer version is downloaded and checked, waiting to install.
+    Ready(String),
+}
+
+/// What happened in the whole tab strip this frame, applied once it is drawn.
+#[derive(Default)]
+struct StripClicks {
+    select: Option<usize>,
+    close: Option<usize>,
+    tab_action: Option<(usize, groups::TabAction)>,
+    group_action: Option<(u64, groups::GroupAction)>,
+    drag_started: Option<usize>,
+    slots: Vec<(Rect, groups::DropTarget)>,
+}
+
+impl StripClicks {
+    fn note(&mut self, index: usize, tab: TabClicks) {
+        if tab.selected || tab.drag_started {
+            self.select = Some(index);
+        }
+        if tab.close {
+            self.close = Some(index);
+        }
+        if tab.drag_started {
+            self.drag_started = Some(index);
+        }
+        self.tab_action = tab.action.map(|action| (index, action)).or(self.tab_action);
+    }
+}
+
+/// What happened to one tab in the tab strip this frame.
+struct TabClicks {
+    selected: bool,
+    close: bool,
+    action: Option<groups::TabAction>,
+    drag_started: bool,
 }
 
 struct Tab {
@@ -475,7 +521,11 @@ struct Browser {
     confirm_clear: bool,
     suggestions: Vec<Suggestion>,
     suggest_index: Option<usize>,
-    suggest_rect: Rect,
+    /// The address field, where the suggestions drop down from.
+    address_rect: Rect,
+    /// Whether the pointer is over the suggestions, so a click there doesn't close them first.
+    suggest_hover: bool,
+    suggest_styled: bool,
     downloads: downloads::List,
     downloads_dirty: Rc<Cell<bool>>,
     import_sources: Vec<importer::Source>,
@@ -503,6 +553,9 @@ struct Browser {
     update_status: update::Status,
     update_allowed: bool,
     update_restart: bool,
+    /// The startup note about updates, at the top of the window until dismissed.
+    update_banner: Option<UpdateBanner>,
+    last_banner: Option<UpdateBanner>,
     icons: HashMap<String, egui::TextureHandle>,
     placeholder: egui::TextureHandle,
     groups: Vec<saved::Group>,
@@ -529,6 +582,10 @@ struct Browser {
     owner: Rc<Cell<isize>>,
     relaunch: bool,
     renaming: Option<(Rename, String)>,
+    /// The tab being dragged in the tab strip and where on it the pointer took hold.
+    tab_drag: Option<(u64, Vec2)>,
+    /// When the Copy link button last copied, so it can show a tick for a moment.
+    copied_at: Option<Instant>,
     /// Tabs shown side by side, by id; two to four, or none.
     split: Vec<u64>,
     profile_names: Vec<String>,
@@ -574,12 +631,14 @@ impl Browser {
         };
         let bookmarks = if shot.is_none() { saved::read(&data.join("Bookmarks.txt")).unwrap_or_default() } else { Vec::new() };
         let intro = shot.is_none().then(Instant::now);
+        let updated = shot.is_none() && changelog::updated_from(&data).is_some();
         let settings = if shot.is_none() {
             Settings::parse(&fs::read_to_string(data.join("Settings.txt")).unwrap_or_default())
         } else {
             Settings::default()
         };
         settings.apply();
+        load_fonts(ctx);
         apply_theme(ctx);
         if !animations_enabled() {
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
@@ -636,7 +695,9 @@ impl Browser {
             confirm_clear: false,
             suggestions: Vec::new(),
             suggest_index: None,
-            suggest_rect: Rect::NOTHING,
+            address_rect: Rect::NOTHING,
+            suggest_hover: false,
+            suggest_styled: false,
             downloads: Rc::new(RefCell::new(saved_downloads)),
             downloads_dirty: Rc::new(Cell::new(false)),
             import_sources: Vec::new(),
@@ -664,6 +725,8 @@ impl Browser {
             update_status: update::Status::Idle,
             update_allowed,
             update_restart: false,
+            last_banner: None,
+            update_banner: updated.then_some(UpdateBanner::Updated),
             icons: HashMap::new(),
             placeholder: ctx.load_texture("placeholder-icon", icons::placeholder(), egui::TextureOptions::LINEAR),
             groups: Vec::new(),
@@ -687,6 +750,8 @@ impl Browser {
             owner: Rc::new(Cell::new(0)),
             relaunch: false,
             renaming: None,
+            tab_drag: None,
+            copied_at: None,
             split: Vec::new(),
             profile_names: Vec::new(),
             new_profile: String::new(),
@@ -1116,7 +1181,7 @@ impl Browser {
     }
 
     fn build_view(&mut self, window: &impl HasWindowHandle, id: u64, url: &str) -> Result<WebView, String> {
-        let (popup_bus, title_bus, load_bus) = (self.bus.clone(), self.bus.clone(), self.bus.clone());
+        let (popup_bus, title_bus, load_bus, choice_bus) = (self.bus.clone(), self.bus.clone(), self.bus.clone(), self.bus.clone());
         let engine_args = self.engine_args();
         let main_url = Rc::new(RefCell::new(String::new()));
         let navigating = main_url.clone();
@@ -1133,6 +1198,13 @@ impl Browser {
             .with_browser_extensions_enabled(true)
             .with_custom_protocol(HOME_SCHEME.into(), |_, request| home_response(request.uri().path()))
             .with_navigation_handler(move |url| {
+                // The start page's Customize form. Only the start page itself may send it.
+                if let Some(query) = url.strip_prefix(START_CHOICE) {
+                    if navigating.borrow().starts_with(HOME) {
+                        choice_bus.send(Msg::StartChoice(query.to_string()));
+                    }
+                    return false;
+                }
                 let permitted = allowed(&url);
                 *navigating.borrow_mut() = url;
                 permitted
@@ -2127,7 +2199,12 @@ impl Browser {
                     };
                     self.import_status = Some(status);
                 }
-                Msg::Update(status) => self.update_status = status,
+                Msg::Update(status) => {
+                    if let update::Status::Ready(version) = &status {
+                        self.update_banner = Some(UpdateBanner::Ready(version.clone()));
+                    }
+                    self.update_status = status;
+                }
                 Msg::ExtensionsChanged => {
                     self.refresh_extensions();
                     self.check_for_pass();
@@ -2184,6 +2261,18 @@ impl Browser {
                 }
                 Msg::WeatherReady => {
                     self.weather_busy = false;
+                    self.reload_start_pages();
+                }
+                Msg::StartChoice(query) => {
+                    let choice = settings::parse_start_choice(&query);
+                    let mut chosen = self.settings;
+                    chosen.widgets = choice.widgets;
+                    chosen.fahrenheit = choice.fahrenheit;
+                    self.commit_settings(chosen, ctx);
+                    if choice.city != self.weather_city.trim() {
+                        self.weather_city = choice.city;
+                        self.find_weather_place();
+                    }
                     self.reload_start_pages();
                 }
                 Msg::Crashed(id) => {
@@ -2300,6 +2389,43 @@ impl Browser {
     }
 
 
+    fn update_bar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        // The text stays while the bar slides away, so the slide isn't empty.
+        if self.update_banner.is_some() {
+            self.last_banner = self.update_banner.clone();
+        }
+        let Some(banner) = self.last_banner.clone() else { return };
+        let p = palette();
+        ui.horizontal_centered(|ui| {
+            let (mark, text, action) = match &banner {
+                UpdateBanner::Updated => ("\u{2728}", format!("Ferrite was updated to {}.", env!("CARGO_PKG_VERSION")), "See what's new"),
+                UpdateBanner::Ready(version) => ("\u{2b07}", format!("Ferrite {version} is ready. It installs when you close Ferrite."), "Restart to update"),
+            };
+            ui.label(egui::RichText::new(mark).size(15.0));
+            ui.colored_label(p.text, text);
+            let main = egui::Button::new(egui::RichText::new(action).color(p.on_accent())).fill(p.accent);
+            if ui.add(main).clicked() {
+                match banner {
+                    UpdateBanner::Updated => {
+                        self.open_tab(frame, WHATS_NEW);
+                        self.changelog_opened();
+                    }
+                    UpdateBanner::Ready(_) => {
+                        self.update_restart = true;
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+                self.update_banner = None;
+            }
+            if ui.button(if matches!(banner, UpdateBanner::Ready(_)) { "Later" } else { "Dismiss" }).clicked() {
+                if banner == UpdateBanner::Updated {
+                    self.changelog_opened();
+                }
+                self.update_banner = None;
+            }
+        });
+    }
+
     fn password_banner(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             let (text, action) = match &self.pass {
@@ -2386,25 +2512,36 @@ impl Browser {
     }
 
     /// Draws one tab and says whether it was picked, asked to close, or moved between groups.
-    fn paint_tab(&self, ui: &mut egui::Ui, index: usize, rect: Rect, radius: CornerRadius, show_close: bool) -> (bool, bool, Option<groups::TabAction>) {
+    fn paint_tab(&self, ui: &mut egui::Ui, index: usize, rect: Rect, radius: CornerRadius, show_close: bool) -> TabClicks {
         let tab = &self.tabs[index];
         let id = ui.scope_id().with(("tab", tab.id));
-        let response = ui.interact(rect, id, Sense::click());
+        let response = ui.interact(rect, id, Sense::click_and_drag());
         let title = if tab.title.is_empty() { tab.url.as_str() } else { tab.title.as_str() };
         let active = index == self.active;
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, title));
         let (selected, mut close) = (response.clicked(), response.middle_clicked());
         let p = palette();
-        let fill = if active { p.bar } else if response.hovered() { p.hover } else { p.bg };
+        let in_split = self.split.contains(&tab.id) && self.split_shown();
+        let fill = if active {
+            p.bar
+        } else if response.hovered() {
+            p.hover
+        } else if in_split {
+            // Pages showing beside the active one share its colour, a little fainter.
+            p.bg.lerp_to_gamma(p.bar, 0.55)
+        } else {
+            p.bg
+        };
         ui.painter().rect_filled(rect, radius, fill);
         if let Some(group) = tab.group.and_then(|id| self.group(id)) {
             let y = rect.bottom() - 1.5;
             ui.painter().line_segment([pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)], Stroke::new(2.5, groups::color(group)));
         }
         let action = if response.secondary_clicked() { self.tab_menu(index) } else { None };
-        if self.split.contains(&tab.id) {
-            // Tabs in split view carry a mark along their top edge.
-            gradient_line(ui.painter(), pos2(rect.left() + 8.0, rect.top() + 1.5), pos2(rect.right() - 8.0, rect.top() + 1.5), 2.0);
+        if in_split {
+            // A small split mark at the tab's top, accent on the page the keys act on.
+            let mark = Rect::from_center_size(pos2(rect.center().x, rect.top() + 2.5), vec2(18.0, 3.0));
+            ui.painter().rect_filled(mark, 1.5, if active { p.accent } else { p.muted.gamma_multiply(0.6) });
         }
 
         let close_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(18.0));
@@ -2444,7 +2581,29 @@ impl Browser {
             ui.painter().line_segment([c + vec2(3.5, -3.5), c + vec2(-3.5, 3.5)], stroke);
             close |= response.clicked();
         }
-        (selected, close, action)
+        TabClicks { selected, close, action, drag_started: response.drag_started() }
+    }
+
+    /// Starts, carries on and ends a tab drag. `slots` are where each tab and group label is drawn,
+    /// `along_x` says whether the tabs run across (the strip) or down (the side list).
+    fn drag_tabs(&mut self, ui: &egui::Ui, slots: &[(Rect, groups::DropTarget)], started: Option<usize>, along_x: bool) {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if let (Some(index), Some(at)) = (started, pointer)
+            && let Some((rect, _)) = slots.iter().find(|(_, t)| matches!(t, groups::DropTarget::Tab(i) if *i == index))
+        {
+            self.tab_drag = Some((self.tabs[index].id, at - rect.min));
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.tab_drag = None;
+        }
+        let (Some((id, _)), Some(at)) = (self.tab_drag, pointer) else { return };
+        let Some(from) = self.tabs.iter().position(|t| t.id == id) else { return };
+        // Only the pointer's position along the row counts, so a slightly wobbly drag still lands.
+        let over = slots.iter().find(|(rect, _)| if along_x { rect.x_range().contains(at.x) } else { rect.y_range().contains(at.y) });
+        if let Some((_, target)) = over {
+            self.drag_tab_over(from, *target);
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 
     fn tab_list(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -2454,16 +2613,19 @@ impl Browser {
             self.open_tab(frame, HOME);
             self.request_address_focus();
         }
-        let (mut select, mut close, mut tab_action, mut group_action) = (None, None, None, None);
+        let mut clicks = StripClicks::default();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let width = ui.available_width();
             let mut previous = None;
+            let mut lifted = None;
+            let radius = CornerRadius::same(settings::radius().min(12));
             for index in 0..self.tabs.len() {
                 let group = self.tabs[index].group;
                 if let Some(id) = group.filter(|_| group != previous) {
                     let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0 * settings::density()), Sense::hover());
-                    group_action = self.group_chip(ui, rect, id, true).map(|action| (id, action)).or(group_action);
+                    clicks.slots.push((rect, groups::DropTarget::Group(id)));
+                    clicks.group_action = self.group_chip(ui, rect, id, true).map(|action| (id, action)).or(clicks.group_action);
                 }
                 previous = group;
                 if !self.tab_shown(index) {
@@ -2471,13 +2633,41 @@ impl Browser {
                 }
                 let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0 * settings::density()), Sense::hover());
                 let rect = if group.is_some() { rect.with_min_x(rect.left() + 10.0) } else { rect };
-                let (selected, closed, action) = self.paint_tab(ui, index, rect, CornerRadius::same(settings::radius().min(12)), true);
-                select = if selected { Some(index) } else { select };
-                close = if closed { Some(index) } else { close };
-                tab_action = action.map(|action| (index, action)).or(tab_action);
+                clicks.slots.push((rect, groups::DropTarget::Tab(index)));
+                if self.tab_drag.is_some_and(|(id, _)| id == self.tabs[index].id) {
+                    lifted = Some((index, rect));
+                    continue;
+                }
+                clicks.note(index, self.paint_tab(ui, index, rect, radius, true));
+            }
+            // The dragged tab is drawn last, above the others, where the pointer holds it.
+            if let Some((index, rect)) = lifted {
+                let moved = self.lifted_rect(ui, rect, ui.clip_rect(), false);
+                clicks.note(index, self.paint_tab(ui, index, moved, radius, true));
             }
         });
-        self.finish_tab_clicks(ui.ctx(), frame, select, close, tab_action, group_action);
+        self.finish_strip(ui, frame, clicks, false);
+    }
+
+    /// Where the dragged tab is drawn: following the pointer along the row, kept inside the row.
+    fn lifted_rect(&self, ui: &egui::Ui, slot: Rect, bounds: Rect, along_x: bool) -> Rect {
+        let (Some((_, grab)), Some(at)) = (self.tab_drag, ui.input(|i| i.pointer.interact_pos())) else { return slot };
+        let moved = if along_x {
+            let left = (at.x - grab.x).clamp(bounds.left(), (bounds.right() - slot.width()).max(bounds.left()));
+            slot.translate(vec2(left - slot.left(), 0.0))
+        } else {
+            let top = (at.y - grab.y).clamp(bounds.top(), (bounds.bottom() - slot.height()).max(bounds.top()));
+            slot.translate(vec2(0.0, top - slot.top()))
+        };
+        let shadow = egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(70) };
+        ui.painter().add(shadow.as_shape(moved, CornerRadius::same(settings::radius())));
+        moved
+    }
+
+    fn finish_strip(&mut self, ui: &egui::Ui, frame: &eframe::Frame, clicks: StripClicks, along_x: bool) {
+        let started = clicks.drag_started.filter(|_| clicks.close.is_none());
+        self.finish_tab_clicks(ui.ctx(), frame, clicks.select, clicks.close, clicks.tab_action, clicks.group_action);
+        self.drag_tabs(ui, &clicks.slots, started, along_x);
     }
 
     /// Applies what was clicked in the tabs once they are drawn, so no index changes mid-drawing.
@@ -2666,7 +2856,7 @@ impl Browser {
             let name = if item.title.is_empty() { item.url.as_str() } else { item.title.as_str() };
             response.widget_info(|| WidgetInfo::labeled(Role::Link, true, format!("{name}, {}", item.url)));
             if response.hovered() || self.suggest_index == Some(index) {
-                ui.painter().rect_filled(rect, 0, p.hover);
+                ui.painter().rect_filled(rect.shrink2(vec2(6.0, 1.0)), settings::radius().min(8), p.hover);
             }
             if response.clicked() {
                 open = Some(item.url.clone());
@@ -2704,25 +2894,29 @@ impl Browser {
         let labels: f32 = items.iter().filter_map(|item| item.err().map(|(_, w)| w)).sum();
         let count = items.iter().filter(|item| item.is_ok()).count().max(1) as f32;
         let width = ((right - left - 34.0 - labels) / count).clamp(16.0, 230.0);
-        let (mut select, mut close, mut tab_action, mut group_action) = (None, None, None, None);
+        let mut clicks = StripClicks::default();
+        let mut lifted = None;
+        let corner = settings::radius();
+        let radius = CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 };
         let mut x = left;
         for item in items {
             match item {
                 Err((id, chip)) => {
                     let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + chip - 3.0, full.bottom()));
                     x += chip;
-                    group_action = self.group_chip(ui, rect, id, false).map(|action| (id, action)).or(group_action);
+                    clicks.slots.push((rect, groups::DropTarget::Group(id)));
+                    clicks.group_action = self.group_chip(ui, rect, id, false).map(|action| (id, action)).or(clicks.group_action);
                 }
                 Ok(index) => {
                     let rect = Rect::from_min_max(pos2(x, full.top() + 6.0), pos2(x + width - 2.0, full.bottom()));
                     x += width;
                     let show_close = width > 70.0 || (index == self.active && width > 40.0);
-                    let corner = settings::radius();
-                    let radius = CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 };
-                    let (selected, closed, action) = self.paint_tab(ui, index, rect, radius, show_close);
-                    select = if selected { Some(index) } else { select };
-                    close = if closed { Some(index) } else { close };
-                    tab_action = action.map(|action| (index, action)).or(tab_action);
+                    clicks.slots.push((rect, groups::DropTarget::Tab(index)));
+                    if self.tab_drag.is_some_and(|(id, _)| id == self.tabs[index].id) {
+                        lifted = Some((index, rect, show_close));
+                        continue;
+                    }
+                    clicks.note(index, self.paint_tab(ui, index, rect, radius, show_close));
                 }
             }
         }
@@ -2731,7 +2925,11 @@ impl Browser {
             self.open_tab(frame, HOME);
             self.request_address_focus();
         }
-        self.finish_tab_clicks(ui.ctx(), frame, select, close, tab_action, group_action);
+        if let Some((index, rect, show_close)) = lifted {
+            let moved = self.lifted_rect(ui, rect, Rect::from_x_y_ranges(left..=x, full.y_range()), true);
+            clicks.note(index, self.paint_tab(ui, index, moved, CornerRadius::same(corner), show_close));
+        }
+        self.finish_strip(ui, frame, clicks, true);
         plus.right() + 2.0
     }
 
@@ -2740,15 +2938,25 @@ impl Browser {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let (can_back, can_forward, loading) = (tab.can_back, tab.can_forward, tab.loading);
         let is_http = tab.url.to_ascii_lowercase().starts_with("http://");
-        let button = |i: f32| Rect::from_center_size(pos2(full.left() + 24.0 + i * 34.0, full.center().y), Vec2::splat(30.0));
-        if icon_button(ui, button(0.0), Icon::Back, "Back (Alt+Left)", can_back).clicked() {
+        // Right-clicking an empty part of the toolbar picks which buttons show.
+        let bare = ui.interact(full, ui.scope_id().with("toolbar-bare"), Sense::click());
+        if bare.secondary_clicked() {
+            self.toolbar_menu();
+        }
+        let mut slot = 0.0;
+        let mut button = || {
+            let rect = Rect::from_center_size(pos2(full.left() + 24.0 + slot * 34.0, full.center().y), Vec2::splat(30.0));
+            slot += 1.0;
+            rect
+        };
+        if icon_button(ui, button(), Icon::Back, "Back (Alt+Left)", can_back).clicked() {
             self.run(Command::Back, ui.ctx(), frame);
         }
-        if icon_button(ui, button(1.0), Icon::Forward, "Forward (Alt+Right)", can_forward).clicked() {
+        if self.settings.shows(settings::Tool::Forward) && icon_button(ui, button(), Icon::Forward, "Forward (Alt+Right)", can_forward).clicked() {
             self.run(Command::Forward, ui.ctx(), frame);
         }
         let (icon, label) = if loading { (Icon::Stop, "Stop") } else { (Icon::Reload, "Reload (Ctrl+R)") };
-        if icon_button(ui, button(2.0), icon, label, true).clicked() {
+        if self.settings.shows(settings::Tool::Reload) && icon_button(ui, button(), icon, label, true).clicked() {
             if loading {
                 if let Some(view) = self.view() {
                     let _ = unsafe { view.webview().Stop() };
@@ -2757,15 +2965,16 @@ impl Browser {
                 self.run(Command::Reload, ui.ctx(), frame);
             }
         }
-        if icon_button(ui, button(3.0), Icon::Home, "Start page", true).clicked() {
+        if self.settings.shows(settings::Tool::Home) && icon_button(ui, button(), Icon::Home, "Start page", true).clicked() {
             self.close_page();
             if let Some(view) = self.view() {
                 let _ = view.load_url(HOME);
             }
         }
+        let field_left = button().left() + 4.0;
 
         // The person's own order and choice of buttons, from Settings.
-        let shown: Vec<settings::Tool> = self.settings.toolbar.iter().filter(|(_, on)| *on).map(|(tool, _)| *tool).collect();
+        let shown: Vec<settings::Tool> = self.settings.toolbar.iter().filter(|(tool, on)| *on && !tool.fixed()).map(|(tool, _)| *tool).collect();
         let first = full.right() - 10.0 - 34.0 * shown.len() as f32;
         let mut clicked = None;
         for (index, tool) in shown.iter().enumerate() {
@@ -2778,6 +2987,10 @@ impl Browser {
                 settings::Tool::Extensions => (Icon::Puzzle, "Extensions", Some(Module::Extensions)),
                 settings::Tool::Settings => (Icon::Gear, "Settings (Ctrl+,)", Some(Module::Settings)),
                 settings::Tool::Passwords => (Icon::Key, "Passwords, Proton Pass (Ctrl+Shift+X)", None),
+                settings::Tool::Split => (Icon::Split, if self.split_shown() { "Leave split view" } else { "Split view with the next tab" }, None),
+                settings::Tool::CopyLink if self.copied_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) => (Icon::Check, "Link copied", None),
+                settings::Tool::CopyLink => (Icon::Copy, "Copy link", None),
+                settings::Tool::Forward | settings::Tool::Reload | settings::Tool::Home | settings::Tool::Star => continue,
             };
             if icon_button(ui, rect, icon, label, true).clicked() {
                 clicked = Some(*tool);
@@ -2810,12 +3023,21 @@ impl Browser {
             Some(settings::Tool::Groups) => self.toggle_module(Module::Groups),
             Some(settings::Tool::Extensions) => self.toggle_module(Module::Extensions),
             Some(settings::Tool::Settings) => self.toggle_module(Module::Settings),
-            None => {}
+            Some(settings::Tool::Split) => self.toggle_split_button(frame),
+            Some(settings::Tool::CopyLink) => {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| !t.url.starts_with(HOME)) {
+                    ui.ctx().copy_text(tab.url.clone());
+                    self.copied_at = Some(Instant::now());
+                    ui.ctx().request_repaint_after(Duration::from_millis(1600));
+                }
+            }
+            Some(settings::Tool::Forward | settings::Tool::Reload | settings::Tool::Home | settings::Tool::Star) | None => {}
         }
         let field = Rect::from_min_max(
-            pos2(full.left() + 142.0, full.top() + 6.0),
+            pos2(field_left, full.top() + 6.0),
             pos2((first - 6.0).max(full.left() + 260.0), full.bottom() - 6.0),
         );
+        self.address_rect = field;
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
         let border = if self.editing && window_focused { palette().accent } else { palette().hover };
         let field_radius = (f32::from(settings::radius()) * 1.9).min(field.height() / 2.0) as u8;
@@ -2832,14 +3054,19 @@ impl Browser {
             );
             text_left = badge.right() + 10.0;
         }
-        let star = Rect::from_center_size(pos2(field.right() - 17.0, field.center().y), Vec2::splat(24.0));
-        let (bookmarkable, bookmarked) = self.tabs.get(self.active).map_or((false, false), |t| {
-            (self.shot.is_none() && !t.url.starts_with(HOME), self.bookmarks.iter().any(|b| b.url == t.url))
-        });
-        let star_icon = if bookmarked { Icon::StarOn } else { Icon::Star };
-        if icon_button(ui, star, star_icon, "Bookmark this page (Ctrl+D)", bookmarkable).clicked() {
-            self.toggle_bookmark();
-        }
+        let star = if self.settings.shows(settings::Tool::Star) {
+            let star = Rect::from_center_size(pos2(field.right() - 17.0, field.center().y), Vec2::splat(24.0));
+            let (bookmarkable, bookmarked) = self.tabs.get(self.active).map_or((false, false), |t| {
+                (self.shot.is_none() && !t.url.starts_with(HOME), self.bookmarks.iter().any(|b| b.url == t.url))
+            });
+            let star_icon = if bookmarked { Icon::StarOn } else { Icon::Star };
+            if icon_button(ui, star, star_icon, "Bookmark this page (Ctrl+D)", bookmarkable).clicked() {
+                self.toggle_bookmark();
+            }
+            star
+        } else {
+            Rect::from_min_max(pos2(field.right() - 8.0, field.top()), field.right_bottom())
+        };
         let text_rect = Rect::from_min_max(pos2(text_left, field.top() + 1.0), pos2(star.left() - 4.0, field.bottom() - 1.0));
         if self.editing && !self.suggestions.is_empty() {
             let count = self.suggestions.len();
@@ -2893,8 +3120,7 @@ impl Browser {
             response.surrender_focus();
         }
         // A click on a suggestion takes focus first, so the list stays while the pointer is on it.
-        let over_list = ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| self.suggest_rect.contains(at));
-        if !self.editing && !over_list {
+        if !self.editing && !self.suggest_hover {
             self.suggestions.clear();
             self.suggest_index = None;
         }
@@ -2917,11 +3143,74 @@ impl Browser {
         }
     }
 
+    /// The quick way to tidy the toolbar: a menu of every button with a tick on the ones showing.
+    fn toolbar_menu(&mut self) {
+        let mut items: Vec<menu::Item> = settings::TOOLS.iter().map(|t| menu::checked(t.2, self.settings.shows(t.0))).collect();
+        items.push(menu::Item::Separator);
+        items.push(menu::action("Customize toolbar..."));
+        match menu::show(self.hwnd, &items) {
+            Some(index) if index < settings::TOOL_COUNT => {
+                let tool = settings::TOOLS[index].0;
+                if let Some(entry) = self.settings.toolbar.iter_mut().find(|(t, _)| *t == tool) {
+                    entry.1 = !entry.1;
+                }
+                self.settings_dirty = true;
+            }
+            Some(_) => {
+                self.settings_tab = SettingsTab::Appearance;
+                self.open_page(Module::Settings);
+            }
+            None => {}
+        }
+    }
+
+    /// The Split view button: leaves split view, or splits the page with the tab after it.
+    fn toggle_split_button(&mut self, frame: &eframe::Frame) {
+        if self.split_shown() {
+            self.run_tab_action(self.active, groups::TabAction::Split(groups::SplitAction::Exit));
+        } else if self.tabs.len() > 1 {
+            let other = if self.active + 1 < self.tabs.len() { self.active + 1 } else { self.active - 1 };
+            self.run_tab_action(other, groups::TabAction::Split(groups::SplitAction::With));
+            self.sync_views(frame);
+        }
+    }
+
+    /// In split view each page has a small handle above it: filled in the accent for the page the
+    /// toolbar and keys act on, faint for the others. Clicking a handle makes that page the active one.
+    fn split_handles(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, page: Rect) {
+        let shown = self.shown_tabs();
+        if shown.len() < 2 || self.page.is_some() {
+            return;
+        }
+        let p = palette();
+        let mut chosen = None;
+        for (&index, pane) in shown.iter().zip(split_panes(page, shown.len())) {
+            let strip = Rect::from_min_size(pane.min, vec2(pane.width(), SPLIT_HANDLE));
+            let id = ui.scope_id().with(("split-handle", self.tabs[index].id));
+            let response = ui.interact(strip, id, Sense::click());
+            let active = index == self.active;
+            // The handle widens when its page becomes the active one.
+            let grow = ui.ctx().animate_bool_with_time(id, active, 0.18);
+            let width = egui::lerp(28.0..=64.0, grow) + if response.hovered() { 8.0 } else { 0.0 };
+            let pill = Rect::from_center_size(strip.center(), vec2(width, 4.0));
+            let color = if active { p.accent } else if response.hovered() { p.muted } else { p.hover };
+            ui.painter().rect_filled(pill, 2, color);
+            let title = self.tabs[index].title.clone();
+            response.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, format!("Split page: {title}")));
+            if response.clicked() {
+                chosen = Some(index);
+            }
+        }
+        if let Some(index) = chosen {
+            self.select(index, frame);
+        }
+    }
+
     fn place_page(&mut self, rect: Rect, ppp: f32) {
         self.page_rect = rect;
         self.ppp = ppp;
         let shown = self.shown_tabs();
-        let panes = split_panes(rect, shown.len());
+        let panes: Vec<Rect> = split_panes(rect, shown.len()).into_iter().map(|pane| if shown.len() > 1 { split_view(pane) } else { pane }).collect();
         let px = |r: Rect| [(r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32, (r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
         let key: Vec<(u64, [i32; 4])> = shown.iter().zip(&panes).map(|(&index, pane)| (self.tabs[index].id, px(*pane))).collect();
         if key != self.page_key && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -2999,16 +3288,6 @@ impl Browser {
                 .frame(egui::Frame::new().fill(palette().bar))
                 .show(ui, |ui| self.toolbar(ui, frame));
         }
-        if self.suggestions.is_empty() {
-            self.suggest_rect = Rect::NOTHING;
-        } else {
-            let height = self.suggestions.len() as f32 * SUGGESTION_ROW;
-            let list = egui::Panel::top("suggestions")
-                .exact_size(height)
-                .frame(egui::Frame::new().fill(palette().field))
-                .show(ui, |ui| self.suggestions_list(ui));
-            self.suggest_rect = list.response.rect;
-        }
         if !self.bookmarks.is_empty() {
             egui::Panel::top("bookmarks")
                 .exact_size(30.0 * density)
@@ -3041,6 +3320,14 @@ impl Browser {
                 .exact_size(42.0)
                 .frame(egui::Frame::new().fill(palette().field).inner_margin(egui::Margin::symmetric(14, 0)))
                 .show(ui, |ui| self.store_bar(ui, store, id));
+        }
+        // The update note slides down from under the toolbar rather than appearing at once.
+        let opened = ui.ctx().animate_bool_with_time(egui::Id::unique("update-banner"), self.update_banner.is_some(), 0.25);
+        if opened > 0.0 {
+            egui::Panel::top("update")
+                .exact_size(44.0 * opened)
+                .frame(egui::Frame::new().fill(palette().field.lerp_to_gamma(palette().accent, 0.1)).inner_margin(egui::Margin::symmetric(14, 0)))
+                .show(ui, |ui| self.update_bar(ui, frame));
         }
         if self.show_banner {
             egui::Panel::top("passwords")
@@ -3211,23 +3498,11 @@ impl eframe::App for Browser {
                 rect
             })
             .inner;
-        // Suggestions slide the page down at its full size, so the site doesn't have to re-lay itself out.
-        let page = if self.suggestions.is_empty() {
-            page
-        } else {
-            Rect::from_min_size(page.min, vec2(page.width(), self.page_rect.height().max(page.height())))
-        };
         self.place_page(page, ctx.pixels_per_point());
         self.sync_views(frame);
-        let shown = self.shown_tabs();
-        if shown.len() > 1 && self.page.is_none() {
-            // The gap between split pages shows which one the toolbar and keys act on.
-            let panes = split_panes(page, shown.len());
-            if let Some(pane) = shown.iter().position(|&i| i == self.active).and_then(|i| panes.get(i)) {
-                ui.painter().rect_stroke(pane.expand(2.0), 4, Stroke::new(2.0, palette().accent), egui::StrokeKind::Middle);
-            }
-        }
+        self.split_handles(ui, frame, page);
         self.floating_panel(&ctx, frame);
+        self.suggestion_popup(&ctx);
         if !self.fullscreen {
             resize_edges(&ctx);
         }
@@ -3347,9 +3622,19 @@ fn web_rect(rect: Rect, ppp: f32) -> WebRect {
     }
 }
 
+/// Height of the strip above each page in split view, which holds its handle.
+const SPLIT_HANDLE: f32 = 10.0;
+
+/// The part of a split pane the page fills; the strip above it holds the handle.
+fn split_view(pane: Rect) -> Rect {
+    if pane.height() > SPLIT_HANDLE * 4.0 { pane.with_min_y(pane.top() + SPLIT_HANDLE) } else { pane }
+}
+
 /// Splits the page area for split view: side by side for two or three pages, a grid of four.
+/// With more than one page there is a margin around them, so each sits on its own card.
 fn split_panes(rect: Rect, count: usize) -> Vec<Rect> {
     const GAP: f32 = 6.0;
+    let rect = if count > 1 { Rect::from_min_max(pos2(rect.left() + GAP, rect.top()), rect.max - vec2(GAP, GAP)) } else { rect };
     let column = |i: usize, of: usize, r: Rect| {
         let w = (r.width() - GAP * (of - 1) as f32) / of as f32;
         Rect::from_min_size(pos2(r.left() + i as f32 * (w + GAP), r.top()), vec2(w, r.height()))
@@ -3408,9 +3693,50 @@ fn engine_error(detail: &str) -> String {
     format!("The Chromium engine could not start. Installing the Microsoft WebView2 Runtime usually fixes this.\n\n{detail}")
 }
 
+/// Draws Ferrite's own text in Windows' interface font, Segoe UI, hinted to the pixel grid so it is
+/// as sharp as the rest of Windows. egui's built-in fonts stay behind it for emoji and symbols.
+fn load_fonts(ctx: &egui::Context) {
+    let folder = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+    let mut fonts = egui::FontDefinitions::default();
+    let sharp = egui::FontTweak { hinting: Some(true), subpixel_binning: Some(false), ..Default::default() };
+    for (name, file, family) in [("Segoe UI", "segoeui.ttf", egui::FontFamily::Proportional), ("Consolas", "consola.ttf", egui::FontFamily::Monospace)] {
+        // A missing font leaves egui's own in place.
+        if let Ok(bytes) = fs::read(folder.join(file)) {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes).tweak(sharp.clone())));
+            fonts.families.entry(family).or_default().insert(0, name.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        use egui::{FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Button, FontId::proportional(13.5)),
+            (TextStyle::Heading, FontId::proportional(20.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        style.spacing.button_padding = vec2(10.0, 4.0);
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.animation_time = 0.12;
+    });
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let p = palette();
     let mut visuals = if p.is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
+    visuals.text_options.subpixel_binning = false;
+    // Flat buttons that only show a fill when pointed at, like the rest of the window.
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.weak_bg_fill = p.field;
+    visuals.widgets.inactive.bg_fill = p.field;
+    visuals.widgets.hovered.weak_bg_fill = p.hover;
+    visuals.widgets.hovered.bg_fill = p.hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    visuals.widgets.active.weak_bg_fill = p.hover.lerp_to_gamma(p.accent, 0.25);
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
+    visuals.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if p.is_light() { 40 } else { 90 }) };
     visuals.selection.bg_fill = p.accent.gamma_multiply(0.45);
     visuals.selection.stroke = Stroke::new(1.0, p.text);
     visuals.hyperlink_color = p.accent;
@@ -3626,10 +3952,32 @@ fn start_page(data: &std::path::Path) -> String {
     if settings::widget_on("weather") {
         page = page.replace("<!--weather-->", &weather::widget(data));
     }
+    page = page.replace("<!--customize-->", &customize_panel(data));
     if settings::wallpaper_on() && data.join("Wallpaper.img").is_file() {
         page = page.replacen("<body>", "<body class=\"wallpaper\">", 1);
     }
     page
+}
+
+/// The start page's Customize button and the panel it opens: which widgets show, and the weather's
+/// city and unit. Sending it goes to `START_CHOICE`, which Ferrite reads instead of loading.
+fn customize_panel(data: &std::path::Path) -> String {
+    let mut html = format!("<details class=\"customize\"><summary>Customize</summary><form action=\"{}\" method=\"get\"><h2>Start page</h2>", START_CHOICE.trim_end_matches('?'));
+    for (key, name) in settings::WIDGETS {
+        let on = if settings::widget_on(key) { " checked" } else { "" };
+        html.push_str(&format!("<label><input type=\"checkbox\" name=\"w\" value=\"{key}\"{on}>{}</label>", escape(name)));
+    }
+    let city = weather::load_place(data).map(|p| p.name).unwrap_or_default();
+    let fahrenheit = settings::fahrenheit();
+    html.push_str(&format!(
+        "<input class=\"city\" name=\"city\" value=\"{}\" placeholder=\"City for the weather\" aria-label=\"City for the weather\" autocomplete=\"off\" maxlength=\"80\">\
+         <div class=\"units\"><label><input type=\"radio\" name=\"unit\" value=\"c\"{}>\u{b0}C</label><label><input type=\"radio\" name=\"unit\" value=\"f\"{}>\u{b0}F</label></div>\
+         <p class=\"note\">Only the city's map position is sent, to Open-Meteo.</p><button type=\"submit\">Save</button></form></details>",
+        escape(&city),
+        if fahrenheit { "" } else { " checked" },
+        if fahrenheit { " checked" } else { "" },
+    ));
+    html
 }
 
 fn home_response(path: &str) -> Response<Cow<'static, [u8]>> {
@@ -3715,14 +4063,20 @@ enum Icon {
     List,
     Groups,
     Puzzle,
+    Split,
+    Copy,
+    Check,
 }
 
 fn icon_button(ui: &mut egui::Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let response = ui.interact(rect, ui.scope_id().with(label), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
-    if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, 7, palette().hover);
+    // The hover fill fades in and out instead of snapping.
+    let shown = ui.ctx().animate_bool_with_time(response.id, enabled && response.hovered(), 0.12);
+    if shown > 0.0 {
+        let pressed = if response.is_pointer_button_down_on() { 0.94 } else { 1.0 };
+        ui.painter().rect_filled(rect.scale_from_center(pressed), 7, palette().hover.gamma_multiply(shown));
     }
     let color = match icon {
         Icon::StarOn => palette().accent,
@@ -3831,6 +4185,15 @@ fn paint_icon(painter: &egui::Painter, c: Pos2, icon: Icon, stroke: Stroke) {
                 line(&[(-2.5, y), (6.0, y)]);
             }
         }
+        Icon::Split => {
+            line(&[(-7.0, -5.5), (-1.2, -5.5), (-1.2, 5.5), (-7.0, 5.5), (-7.0, -5.5)]);
+            line(&[(1.2, -5.5), (7.0, -5.5), (7.0, 5.5), (1.2, 5.5), (1.2, -5.5)]);
+        }
+        Icon::Copy => {
+            line(&[(-2.0, -6.0), (6.0, -6.0), (6.0, 3.0)]);
+            line(&[(-6.0, -2.5), (3.0, -2.5), (3.0, 6.5), (-6.0, 6.5), (-6.0, -2.5)]);
+        }
+        Icon::Check => line(&[(-5.5, 0.5), (-1.5, 4.5), (6.0, -4.5)]),
         Icon::Star | Icon::StarOn => {
             let point = |i: usize, radius: f32| {
                 let a = (-90.0 + i as f32 * 36.0_f32).to_radians();

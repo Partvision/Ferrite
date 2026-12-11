@@ -30,17 +30,39 @@ pub enum Tool {
     Extensions,
     Settings,
     Passwords,
+    Forward,
+    Reload,
+    Home,
+    Star,
+    Split,
+    CopyLink,
 }
 
-pub const TOOLS: [(Tool, &str, &str); 7] = [
-    (Tool::Bookmarks, "bookmarks", "Bookmarks"),
-    (Tool::History, "history", "History"),
-    (Tool::Downloads, "downloads", "Downloads"),
-    (Tool::Groups, "groups", "Tab groups"),
-    (Tool::Extensions, "extensions", "Extensions"),
-    (Tool::Settings, "settings", "Settings"),
-    (Tool::Passwords, "passwords", "Passwords"),
+pub const TOOL_COUNT: usize = 13;
+
+/// Every toolbar button: its key in the settings file, its name, and whether it shows at first.
+pub const TOOLS: [(Tool, &str, &str, bool); TOOL_COUNT] = [
+    (Tool::Bookmarks, "bookmarks", "Bookmarks", true),
+    (Tool::History, "history", "History", true),
+    (Tool::Downloads, "downloads", "Downloads", true),
+    (Tool::Groups, "groups", "Tab groups", true),
+    (Tool::Extensions, "extensions", "Extensions", true),
+    (Tool::Settings, "settings", "Settings", true),
+    (Tool::Passwords, "passwords", "Passwords", true),
+    (Tool::Forward, "forward", "Forward", true),
+    (Tool::Reload, "reload", "Reload", true),
+    (Tool::Home, "home", "Start page", true),
+    (Tool::Star, "star", "Bookmark star in the address bar", true),
+    (Tool::Split, "split", "Split view", false),
+    (Tool::CopyLink, "copylink", "Copy link", false),
 ];
+
+impl Tool {
+    /// Buttons that keep their place beside Back or in the address bar; only the others can be reordered.
+    pub fn fixed(self) -> bool {
+        matches!(self, Tool::Forward | Tool::Reload | Tool::Home | Tool::Star)
+    }
+}
 
 pub fn tool_name(tool: Tool) -> &'static str {
     TOOLS.iter().find(|t| t.0 == tool).map_or("", |t| t.2)
@@ -132,6 +154,7 @@ static CURRENT_RADIUS: AtomicU8 = AtomicU8::new(8);
 static CURRENT_DENSITY: AtomicU8 = AtomicU8::new(1);
 static CURRENT_WIDGETS: AtomicU8 = AtomicU8::new(DEFAULT_WIDGETS);
 static CURRENT_WALLPAPER: AtomicU8 = AtomicU8::new(0);
+static CURRENT_FAHRENHEIT: AtomicU8 = AtomicU8::new(0);
 
 const DEFAULT_WIDGETS: u8 = 0b110_0110;
 
@@ -150,6 +173,11 @@ pub fn radius() -> u8 {
 /// How much bars grow or shrink with the chosen density.
 pub fn density() -> f32 {
     DENSITIES[usize::from(CURRENT_DENSITY.load(Ordering::Relaxed)).min(DENSITIES.len() - 1)].1
+}
+
+/// Whether temperatures show in Fahrenheit.
+pub fn fahrenheit() -> bool {
+    CURRENT_FAHRENHEIT.load(Ordering::Relaxed) == 1
 }
 
 pub fn widget_on(key: &str) -> bool {
@@ -210,7 +238,7 @@ pub struct Settings {
     pub panel_opacity: u8,
     pub panel_blur: bool,
     pub layouts: [Layout; 6],
-    pub toolbar: [(Tool, bool); 7],
+    pub toolbar: [(Tool, bool); TOOL_COUNT],
     pub widgets: u8,
     pub wallpaper: bool,
     /// Lets the engine draw with the graphics card; turning it off needs a restart.
@@ -246,7 +274,7 @@ impl Default for Settings {
             panel_opacity: 96,
             panel_blur: true,
             layouts: [Layout::Floating; 6],
-            toolbar: TOOLS.map(|t| (t.0, true)),
+            toolbar: TOOLS.map(|t| (t.0, t.3)),
             widgets: DEFAULT_WIDGETS,
             wallpaper: false,
             hardware_accel: true,
@@ -263,7 +291,9 @@ impl Default for Settings {
     }
 }
 
-fn parse_toolbar(value: &str) -> Option<[(Tool, bool); 7]> {
+/// Reads the toolbar's order and choice. Buttons added in later versions, missing from an older
+/// file, join at the end with their first setting.
+fn parse_toolbar(value: &str) -> Option<[(Tool, bool); TOOL_COUNT]> {
     let mut out = Vec::new();
     for item in value.split(',') {
         let (shown, key) = item.strip_prefix('-').map_or((true, item), |rest| (false, rest));
@@ -273,7 +303,67 @@ fn parse_toolbar(value: &str) -> Option<[(Tool, bool); 7]> {
         }
         out.push((tool, shown));
     }
+    for (tool, _, _, shown) in TOOLS {
+        if !out.iter().any(|(known, _)| *known == tool) {
+            out.push((tool, shown));
+        }
+    }
     out.try_into().ok()
+}
+
+impl Settings {
+    pub fn shows(&self, tool: Tool) -> bool {
+        self.toolbar.iter().any(|&(t, on)| t == tool && on)
+    }
+}
+
+/// What the start page's Customize panel sends: the widgets ticked, the weather city and unit.
+#[derive(Debug, PartialEq)]
+pub struct StartChoice {
+    pub widgets: u8,
+    pub city: String,
+    pub fahrenheit: bool,
+}
+
+/// Reads the Customize panel's form, as the query of `/customize?w=clock&w=weather&city=Oslo&unit=c`.
+pub fn parse_start_choice(query: &str) -> StartChoice {
+    let mut choice = StartChoice { widgets: 0, city: String::new(), fahrenheit: false };
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = form_decode(value);
+        match key {
+            "w" => choice.widgets |= WIDGETS.iter().position(|w| w.0 == value).map_or(0, |i| 1 << i),
+            "city" => choice.city = value.chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string(),
+            "unit" => choice.fahrenheit = value == "f",
+            _ => {}
+        }
+    }
+    choice
+}
+
+/// Undoes a form's encoding: `+` for spaces and `%xx` for other bytes.
+fn form_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_widgets(value: &str) -> Option<u8> {
@@ -443,6 +533,7 @@ impl Settings {
         CURRENT_RADIUS.store(self.radius, Ordering::Relaxed);
         CURRENT_DENSITY.store(self.density, Ordering::Relaxed);
         CURRENT_WIDGETS.store(self.widgets, Ordering::Relaxed);
+        CURRENT_FAHRENHEIT.store(u8::from(self.fahrenheit), Ordering::Relaxed);
         CURRENT_WALLPAPER.store(u8::from(self.wallpaper), Ordering::Relaxed);
     }
 
@@ -513,6 +604,7 @@ mod tests {
     fn settings_survive_a_round_trip() {
         for history_days in [None, Some(0), Some(1), Some(7), Some(30)] {
             let mut toolbar = TOOLS.map(|t| (t.0, true));
+            toolbar[11].1 = false;
             toolbar.swap(0, 6);
             toolbar[2].1 = false;
             let mut layouts = [Layout::Floating; 6];
@@ -553,12 +645,24 @@ mod tests {
     }
 
     #[test]
-    fn a_toolbar_must_list_every_button_once() {
+    fn the_start_page_choice_is_read_safely() {
+        let choice = parse_start_choice("w=clock&w=weather&w=rocket&city=S%C3%A3o+Paulo&unit=f");
+        assert_eq!(choice, StartChoice { widgets: 0b100_0001, city: "S\u{e3}o Paulo".into(), fahrenheit: true });
+        assert_eq!(parse_start_choice("city=%0Aevil%&unit=c"), StartChoice { widgets: 0, city: "evil%".into(), fahrenheit: false });
+        assert_eq!(parse_start_choice(""), StartChoice { widgets: 0, city: String::new(), fahrenheit: false });
+    }
+
+    #[test]
+    fn a_toolbar_lists_every_button_once() {
         let order = "passwords,settings,-extensions,groups,downloads,history,bookmarks";
         assert_eq!(parse_toolbar(order).unwrap()[0], (Tool::Passwords, true));
         assert_eq!(parse_toolbar(order).unwrap()[2], (Tool::Extensions, false));
         assert!(parse_toolbar("history,history,downloads,groups,extensions,settings,passwords").is_none());
-        assert!(parse_toolbar("history,downloads").is_none());
+        // A file from before a button existed gets it at the end, as it first shows.
+        let older = parse_toolbar("history,downloads").unwrap();
+        assert_eq!(older[0], (Tool::History, true));
+        assert_eq!(older[TOOL_COUNT - 1], (Tool::CopyLink, false));
+        assert!(older.iter().any(|&t| t == (Tool::Bookmarks, true)));
         assert!(parse_toolbar("history,downloads,groups,extensions,settings,passwords,bookmarks,rocket").is_none());
         assert_eq!(parse_widgets(""), Some(0));
         assert_eq!(parse_widgets("clock,shortcuts"), Some(0b10_0001));

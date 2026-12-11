@@ -32,17 +32,46 @@
   .news:focus-visible, .tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent2)); }
   .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  form { width: min(600px, 100%); }
-  input {
+  form[role=search] { width: min(600px, 100%); }
+  form[role=search] input {
     width: 100%; height: 50px; padding: 0 22px; border-radius: min(25px, calc(var(--radius) * 3)); border: 1px solid var(--line); outline: none;
     color: inherit; background: var(--field); font: inherit; font-size: 16px;
   }
-  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+  form[role=search] input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
   .tiles { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: min(640px, 100%); margin: 26px 0 0; }
   .tiles h2 { width: 100%; margin: 0; text-align: center; font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 88px; padding: 10px 6px; border-radius: calc(var(--radius) + 4px);
     color: var(--text); text-decoration: none; font-size: 12px; }
-  .tile:hover { background: color-mix(in srgb, var(--field) 80%, transparent); }
+  .tile { transition: background .15s, transform .15s; }
+  .tile:hover { background: color-mix(in srgb, var(--field) 80%, transparent); transform: translateY(-2px); }
+  /* Each part rises into place, one after another, when the page opens. */
+  body > :not(.customize) { animation: rise .45s cubic-bezier(.2, .8, .2, 1) both; }
+  body > :nth-child(2) { animation-delay: .04s; } body > :nth-child(3) { animation-delay: .08s; } body > :nth-child(4) { animation-delay: .12s; }
+  body > :nth-child(5) { animation-delay: .16s; } body > :nth-child(6) { animation-delay: .2s; } body > :nth-child(n+7) { animation-delay: .24s; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+  .mark { animation-name: rise-mark !important; }
+  @keyframes rise-mark { from { opacity: 0; transform: rotate(45deg) scale(.85); } }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+  .customize { position: fixed; right: 18px; bottom: 16px; z-index: 2; font-size: 13px; }
+  .customize summary { list-style: none; cursor: pointer; padding: 7px 14px; border-radius: 999px; border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--field) 85%, transparent); color: var(--muted); transition: color .15s, border-color .15s; }
+  .customize summary::-webkit-details-marker { display: none; }
+  .customize summary:hover, .customize[open] summary { color: var(--text); border-color: var(--accent); }
+  .customize summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .customize form { position: absolute; right: 0; bottom: calc(100% + 10px); width: 280px; padding: 16px 18px; display: grid; gap: 7px;
+    border-radius: calc(var(--radius) + 8px); border: 1px solid var(--line); background: var(--field);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, .28); animation: rise .2s ease-out both; text-shadow: none; }
+  .customize h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .customize label { display: flex; align-items: center; gap: 9px; color: var(--text); }
+  .customize input[type=checkbox], .customize input[type=radio] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+  .customize .city { width: 100%; height: 34px; padding: 0 12px; margin-top: 4px; border-radius: calc(var(--radius) + 2px); border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); font: inherit; outline: none; }
+  .customize .city:focus { border-color: var(--accent); }
+  .customize .units { display: flex; gap: 16px; }
+  .customize .note { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
+  .customize button { margin-top: 8px; height: 34px; border: 0; border-radius: calc(var(--radius) + 2px); cursor: pointer; font: inherit; font-weight: 600;
+    color: white; background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+  .customize button:hover { filter: brightness(1.08); }
   .icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: calc(var(--radius) + 4px); background: var(--field); border: 1px solid var(--line); font-weight: 600; }
   .icon img { width: 22px; height: 22px; }
   .name { width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: center; }
@@ -72,5 +101,6 @@
     <li><kbd>Ctrl F</kbd>Find in page</li>
     <li><kbd>Ctrl ,</kbd>Settings</li>
   </ul><!--}shortcuts-->
+  <!--customize-->
 </body>
 </html>

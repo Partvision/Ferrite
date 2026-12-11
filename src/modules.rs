@@ -16,7 +16,7 @@ use windows::{
         Graphics::Dwm::{DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute},
         UI::{
             Controls::MARGINS,
-            WindowsAndMessaging::{FindWindowW, GWLP_HWNDPARENT, GetWindowThreadProcessId, SetWindowLongPtrW},
+            WindowsAndMessaging::{FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW, WS_EX_NOACTIVATE},
         },
     },
     core::{HSTRING, PWSTR},
@@ -30,6 +30,7 @@ use crate::{
 };
 
 const PANEL_TITLE: &str = "Ferrite panel";
+const SUGGESTIONS_TITLE: &str = "Ferrite suggestions";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Module {
@@ -131,7 +132,11 @@ pub fn layout_switch(ui: &mut Ui, module: Module, current: Layout) -> Option<Lay
 }
 
 fn find_panel_window() -> Option<HWND> {
-    let window = unsafe { FindWindowW(None, &HSTRING::from(PANEL_TITLE)) }.ok()?;
+    find_window(PANEL_TITLE)
+}
+
+fn find_window(title: &str) -> Option<HWND> {
+    let window = unsafe { FindWindowW(None, &HSTRING::from(title)) }.ok()?;
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
     (process == std::process::id()).then_some(window)
@@ -326,6 +331,44 @@ impl Browser {
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
                 self.open_module = None;
             }
+        });
+    }
+
+    /// The address bar's suggestions drop down over the page in a window of their own, like a menu,
+    /// so the page never moves. The window never takes focus, so typing carries on in the address bar.
+    pub(crate) fn suggestion_popup(&mut self, ctx: &egui::Context) {
+        if self.suggestions.is_empty() || !self.address_rect.is_positive() || self.shot.is_some() {
+            self.suggest_hover = false;
+            self.suggest_styled = false;
+            return;
+        }
+        let Some(main) = ctx.input(|i| i.viewport().inner_rect) else { return };
+        let field = self.address_rect;
+        let height = self.suggestions.len() as f32 * crate::SUGGESTION_ROW + 12.0;
+        let builder = ViewportBuilder::default()
+            .with_title(SUGGESTIONS_TITLE)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_position(main.min + vec2(field.left(), field.bottom() + 4.0))
+            .with_inner_size([field.width(), height]);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of(SUGGESTIONS_TITLE), builder, |ui, _| {
+            if !self.suggest_styled
+                && let Some(window) = find_window(SUGGESTIONS_TITLE)
+            {
+                style_panel(window, self.hwnd, false);
+                unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) | WS_EX_NOACTIVATE.0 as isize) };
+                self.suggest_styled = true;
+            }
+            let p = palette();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, p.hover)).corner_radius(settings::radius() + 4).inner_margin(egui::Margin::symmetric(0, 6)))
+                .show(ui, |ui| self.suggestions_list(ui));
+            self.suggest_hover = ui.input(|i| i.pointer.hover_pos().is_some());
+            // The first frames lay out before the window has its size.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         });
     }
 

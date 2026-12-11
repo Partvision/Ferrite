@@ -34,6 +34,13 @@ pub enum TabAction {
     Split(SplitAction),
 }
 
+/// What a dragged tab is held over.
+#[derive(Clone, Copy)]
+pub enum DropTarget {
+    Tab(usize),
+    Group(u64),
+}
+
 #[derive(Clone, Copy)]
 pub enum SplitAction {
     /// Starts a split view of the tab being looked at and this one.
@@ -116,6 +123,22 @@ impl Browser {
         }
         self.prune_groups();
         self.session_dirty = true;
+    }
+
+    /// Moves a dragged tab as it passes over others: onto a tab it takes that tab's place and
+    /// group, onto a group's label it joins that group.
+    pub(crate) fn drag_tab_over(&mut self, from: usize, over: DropTarget) {
+        match over {
+            DropTarget::Tab(to) if to != from && to < self.tabs.len() => {
+                let group = self.tabs[to].group;
+                move_item(&mut self.tabs, &mut self.active, from, to);
+                self.tabs[to].group = group;
+                self.prune_groups();
+                self.session_dirty = true;
+            }
+            DropTarget::Group(id) if self.tabs.get(from).is_some_and(|t| t.group != Some(id)) => self.set_group(from, Some(id)),
+            _ => {}
+        }
     }
 
     pub(crate) fn prune_groups(&mut self) {
