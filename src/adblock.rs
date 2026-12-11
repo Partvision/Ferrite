@@ -133,8 +133,10 @@ fn looks_like_list(text: &str) -> bool {
 }
 
 /// The rules compiled last time, if they still load, so blocking is strict from the first page.
+/// The saved rules, unread: the window reads them once when it takes them in. Rules that turn
+/// out damaged are removed there, so the next start builds them again.
 pub fn cached(folder: &Path) -> Option<Vec<u8>> {
-    fs::read(folder.join("filters.dat")).ok().filter(|bytes| Engine::default().deserialize(bytes).is_ok())
+    fs::read(folder.join("filters.dat")).ok().filter(|bytes| !bytes.is_empty())
 }
 
 /// True when the saved rules are missing or a week old.
@@ -260,7 +262,7 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         assert!(cached(&folder).is_none() && needs_refresh(&folder));
-        fs::write(folder.join("filters.dat"), b"not a rules file").unwrap();
+        fs::write(folder.join("filters.dat"), b"").unwrap();
         assert!(cached(&folder).is_none());
         fs::write(folder.join("filters.dat"), engine().serialize()).unwrap();
         assert!(cached(&folder).is_some() && !needs_refresh(&folder));

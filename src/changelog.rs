@@ -13,7 +13,18 @@ struct Release {
 }
 
 // Newest first. The top entry must be the version being built.
-const RELEASES: [Release; 6] = [
+const RELEASES: [Release; 7] = [
+    Release {
+        version: "0.6.5",
+        date: "2026-12-11",
+        new: &[
+            "Ads are blocked once instead of twice. While uBlock Origin Lite is running, pages no longer send every image, script and font to Ferrite to be checked as well, so a busy Ferrite window can't hold a page up. Ferrite's own filter only steps in when uBlock is missing or turned off.",
+            "The engine's strict tracking prevention is on while the ad blocker is, blocking known trackers at no cost to page speed.",
+            "Ferrite uses less memory: its own filter rules load only when they are needed and are read once. The opening logo is shorter too.",
+            "Loading animations slow down while Ferrite is in the background or minimised, saving CPU and battery.",
+        ],
+        fixed: &[],
+    },
     Release {
         version: "0.6.0",
         date: "2026-12-11",

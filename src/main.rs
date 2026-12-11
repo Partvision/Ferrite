@@ -70,7 +70,8 @@ use webview2_com::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19,
-        ICoreWebView2_22, ICoreWebView2BrowserExtension, ICoreWebView2Profile2, ICoreWebView2Profile7,
+        ICoreWebView2_22, ICoreWebView2BrowserExtension, ICoreWebView2Profile2, ICoreWebView2Profile3, ICoreWebView2Profile7,
+        COREWEBVIEW2_TRACKING_PREVENTION_LEVEL, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
     },
     PermissionRequestedEventHandler, ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler, TrySuspendCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler,
@@ -126,7 +127,7 @@ const CAPTION_WIDTH: f32 = 46.0;
 const RESIZE_EDGE: f32 = 5.0;
 const PANEL_SIZE: Vec2 = vec2(380.0, 600.0);
 const MIN_DRAG_GAP: f32 = 44.0;
-const INTRO_SECONDS: f32 = 0.85;
+const INTRO_SECONDS: f32 = 0.6;
 const SIDE_TABS_WIDTH: f32 = 224.0;
 const VK_COMMA: u32 = 0xBC;
 const SUGGESTIONS: usize = 6;
@@ -448,6 +449,8 @@ struct Tab {
     group: Option<u64>,
     /// Whether its page is on screen right now; kept in step by `sync_views`.
     shown: bool,
+    /// Whether its page sends each request to Ferrite's own ad filter; kept in step by `sync_request_filter`.
+    filtered: bool,
 }
 
 impl Tab {
@@ -526,6 +529,7 @@ struct Browser {
     /// Whether the pointer is over the suggestions, so a click there doesn't close them first.
     suggest_hover: bool,
     suggest_styled: bool,
+    suggest_frames: u8,
     downloads: downloads::List,
     downloads_dirty: Rc<Cell<bool>>,
     import_sources: Vec<importer::Source>,
@@ -547,6 +551,12 @@ struct Browser {
     ublock: Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
     ublock_installing: bool,
     ublock_status: Option<Result<(), String>>,
+    /// Whether uBlock Origin Lite is installed and on, so Ferrite's own filter can step aside.
+    ublock_on: bool,
+    /// Set once the profile's extensions have been looked through, so Ferrite's filter doesn't load
+    /// at startup only to step aside a moment later for uBlock.
+    ublock_checked: bool,
+    tracking_level: Option<COREWEBVIEW2_TRACKING_PREVENTION_LEVEL>,
     restore_maximized: bool,
     history_cleaned: Option<bool>,
     cleaned_at: Option<Instant>,
@@ -698,6 +708,7 @@ impl Browser {
             address_rect: Rect::NOTHING,
             suggest_hover: false,
             suggest_styled: false,
+            suggest_frames: 0,
             downloads: Rc::new(RefCell::new(saved_downloads)),
             downloads_dirty: Rc::new(Cell::new(false)),
             import_sources: Vec::new(),
@@ -719,6 +730,9 @@ impl Browser {
             ublock: Rc::new(RefCell::new(None)),
             ublock_installing: false,
             ublock_status: None,
+            ublock_on: false,
+            ublock_checked: false,
+            tracking_level: None,
             restore_maximized: false,
             history_cleaned: None,
             cleaned_at: None,
@@ -870,6 +884,7 @@ impl Browser {
                     preload_added: false,
                     group: None,
                     shown: true,
+                    filtered: false,
                 });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
@@ -900,6 +915,7 @@ impl Browser {
                 can_forward: false,
                 crashed_at: None,
                 shown: false,
+                filtered: false,
             });
         }
         self.next_group = groups.iter().map(|g| g.id + 1).max().unwrap_or(1);
@@ -921,6 +937,7 @@ impl Browser {
         match self.build_view(window, id, &url) {
             Ok(view) => {
                 self.tabs[index].view = Some(view);
+                self.tabs[index].filtered = false;
                 self.tabs[index].loading = true;
                 self.tabs[index].shown = self.intro.is_none();
             }
@@ -1397,15 +1414,7 @@ impl Browser {
                     )
                     .map_err(|e| e.to_string())?;
             }
-            match engine.cast::<ICoreWebView2_22>() {
-                Ok(engine) => engine.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    w!("http*"),
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                ),
-                Err(_) => engine.AddWebResourceRequestedFilter(w!("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
-            }
-            .map_err(|e| e.to_string())?;
+            // Requests only reach the handler below once `sync_request_filter` turns the filter on.
             let (enabled, blocked, environment) = (self.ad_blocker.clone(), self.ads_blocked.clone(), view.environment());
             let filters = self.filters.clone();
             engine
@@ -1581,7 +1590,7 @@ impl Browser {
     }
 
     fn load_filters(&mut self) {
-        if self.filters_started || !self.settings.ad_blocker || self.shot.is_some() {
+        if self.filters_started || self.ublock_on || !self.settings.ad_blocker || self.shot.is_some() {
             return;
         }
         self.filters_started = true;
@@ -1639,10 +1648,62 @@ impl Browser {
             let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
             let _ = unsafe { extension.Enable(on, &handler) };
         }
+        self.set_ublock_on(on && installed);
         if installed {
             self.ublock_status = Some(Ok(()));
         } else {
             self.install_ublock();
+        }
+    }
+
+    /// uBlock Origin Lite blocks inside the engine, without slowing requests down. While it runs,
+    /// Ferrite's own filter steps aside and its rules leave memory; it comes back if uBlock is
+    /// missing, turned off or couldn't be set up.
+    pub(crate) fn set_ublock_on(&mut self, on: bool) {
+        self.ublock_on = on;
+        if on {
+            *self.filters.borrow_mut() = None;
+            self.filters_started = false;
+        }
+        self.sync_request_filter();
+    }
+
+    /// Sends each page's requests through Ferrite's own filter only when it is needed. A page with
+    /// the filter on waits for Ferrite's window to check every image, script and font it loads.
+    fn sync_request_filter(&mut self) {
+        let wanted = self.settings.ad_blocker && self.ublock_checked && !self.ublock_on && self.shot.is_none();
+        if wanted {
+            self.load_filters();
+        }
+        for tab in self.tabs.iter_mut().filter(|t| t.filtered != wanted) {
+            let Some(view) = &tab.view else { continue };
+            let engine = view.webview();
+            let done = unsafe {
+                match (engine.cast::<ICoreWebView2_22>(), wanted) {
+                    (Ok(engine), true) => engine.AddWebResourceRequestedFilterWithRequestSourceKinds(w!("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL),
+                    (Ok(engine), false) => engine.RemoveWebResourceRequestedFilterWithRequestSourceKinds(w!("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL),
+                    (Err(_), true) => engine.AddWebResourceRequestedFilter(w!("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+                    (Err(_), false) => engine.RemoveWebResourceRequestedFilter(w!("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+                }
+            };
+            // A failed change is tried again next frame.
+            if done.is_ok() {
+                tab.filtered = wanted;
+            }
+        }
+    }
+
+    /// The engine's own tracker blocking, strict while the ad blocker is on. It works inside the
+    /// engine, so it costs nothing per request.
+    fn sync_tracking_prevention(&mut self) {
+        let level = if self.settings.ad_blocker { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT } else { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED };
+        if self.tracking_level == Some(level) {
+            return;
+        }
+        let Some(view) = self.view() else { return };
+        let set = unsafe { view.webview().cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile3>()).and_then(|p| p.SetPreferredTrackingPreventionLevel(level)) };
+        if set.is_ok() {
+            self.tracking_level = Some(level);
         }
     }
 
@@ -1734,6 +1795,7 @@ impl Browser {
         let asked = profile(view).and_then(|p| unsafe { p.GetBrowserExtensions(&handler) });
         if asked.is_err() {
             self.bus.send(Msg::PassFound(false));
+            self.bus.send(Msg::BlockerFound(false));
         }
     }
 
@@ -2139,17 +2201,21 @@ impl Browser {
                 Msg::FiltersReady(result) => {
                     let loaded = result.and_then(|bytes| {
                         let mut engine = adblock::Engine::default();
-                        engine.deserialize(&bytes).map_err(|_| "the saved rules could not be read".to_string())?;
+                        if engine.deserialize(&bytes).is_err() {
+                            let _ = fs::remove_file(self.data.join("Filters").join("filters.dat"));
+                            return Err("the saved rules could not be read".to_string());
+                        }
                         Ok(engine)
                     });
                     // Turned off while loading: don't keep the rules in memory.
                     self.filter_status = Some(loaded.map(|engine| {
-                        if self.settings.ad_blocker {
+                        if self.settings.ad_blocker && !self.ublock_on {
                             *self.filters.borrow_mut() = Some(engine);
                         }
                     }));
                 }
                 Msg::BlockerFound(found) => {
+                    self.ublock_checked = true;
                     self.sync_ublock();
                     if found && self.session_lock.is_some() && self.shot.is_none() {
                         let root = self.extensions.clone();
@@ -2550,7 +2616,7 @@ impl Browser {
             let t = ui.input(|i| i.time) as f32 * 6.0;
             ui.painter().circle_filled(dot + 3.5 * vec2(t.cos(), t.sin()), 2.0, p.accent);
             // Background spinners don't need a smooth redraw.
-            ui.ctx().request_repaint_after(Duration::from_millis(if active { 33 } else { 250 }));
+            ui.ctx().request_repaint_after(Duration::from_millis(if active && window_in_front(ui.ctx()) { 33 } else { 250 }));
         } else if let Some(icon) = self.icon(&tab.url) {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             ui.painter().image(icon.id(), Rect::from_center_size(dot, Vec2::splat(16.0)), uv, Color32::WHITE);
@@ -3139,7 +3205,8 @@ impl Browser {
                 [pos2(full.left() + (t - 0.25).max(0.0) * w, y), pos2(full.left() + t * w, y)],
                 Stroke::new(2.0, palette().accent),
             );
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            // The loading line only needs to be smooth while someone is looking at the window.
+            ui.ctx().request_repaint_after(Duration::from_millis(if window_in_front(ui.ctx()) { 33 } else { 250 }));
         }
     }
 
@@ -3419,7 +3486,6 @@ impl eframe::App for Browser {
             if self.shot.is_none() {
                 self.clean_history();
             }
-            self.load_filters();
             if self.settings.auto_update {
                 self.check_for_updates(false);
             }
@@ -3430,6 +3496,8 @@ impl eframe::App for Browser {
         }
         self.refresh_weather();
         self.pump(&ctx, frame);
+        self.sync_request_filter();
+        self.sync_tracking_prevention();
         self.shortcuts(&ctx, frame);
         if self.session_dirty || self.downloads_dirty.get() {
             let now = ctx.input(|i| i.time);
@@ -3520,6 +3588,11 @@ impl eframe::App for Browser {
         self.play_intro(&ctx);
         self.screenshot_step(&ctx);
     }
+}
+
+/// Whether the window is focused and not minimised: only then do animations need every frame.
+fn window_in_front(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false))
 }
 
 /// Whether Windows reports a screen reader (Narrator, NVDA and the like) running.

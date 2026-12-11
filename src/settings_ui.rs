@@ -496,16 +496,20 @@ impl Browser {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.ads_blocked.get().to_string()).size(26.0).strong().color(p.accent));
-                    ui.label(RichText::new("requests blocked since Ferrite opened").size(13.0).color(p.muted));
-                });
-                ui.add_space(4.0);
-                hint(ui, &match &self.filter_status {
-                    None => "Getting the full filter lists. The starter list is protecting you until then.".to_string(),
-                    Some(Ok(())) => "Strict filtering with EasyList, EasyPrivacy and uBlock lists, refreshed weekly.".to_string(),
-                    Some(Err(e)) => format!("Using the starter list because {e}."),
-                });
+                if self.ublock_on {
+                    hint(ui, "uBlock Origin Lite blocks ads and trackers inside the engine, so pages load without waiting on Ferrite. The engine's strict tracking prevention is on too.");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(self.ads_blocked.get().to_string()).size(26.0).strong().color(p.accent));
+                        ui.label(RichText::new("requests blocked since Ferrite opened").size(13.0).color(p.muted));
+                    });
+                    ui.add_space(4.0);
+                    hint(ui, &match &self.filter_status {
+                        None => "Getting the full filter lists. The starter list is protecting you until then.".to_string(),
+                        Some(Ok(())) => "Strict filtering with EasyList, EasyPrivacy and uBlock lists, refreshed weekly, until uBlock Origin Lite is ready.".to_string(),
+                        Some(Err(e)) => format!("Using the starter list because {e}."),
+                    });
+                }
                 hint(ui, &match &self.ublock_status {
                     None => "Setting up uBlock Origin Lite for ads that sites serve themselves.".to_string(),
                     Some(Ok(())) => "uBlock Origin Lite is removing ads that sites serve themselves.".to_string(),
@@ -795,9 +799,8 @@ impl Browser {
         apply_theme(ctx);
         if chosen.ad_blocker != old.ad_blocker {
             self.ad_blocker.set(chosen.ad_blocker);
-            if chosen.ad_blocker {
-                self.load_filters();
-            } else {
+            self.sync_ublock();
+            if !chosen.ad_blocker {
                 *self.filters.borrow_mut() = None;
                 self.filters_started = false;
             }

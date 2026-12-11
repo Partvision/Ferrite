@@ -340,6 +340,7 @@ impl Browser {
         if self.suggestions.is_empty() || !self.address_rect.is_positive() || self.shot.is_some() {
             self.suggest_hover = false;
             self.suggest_styled = false;
+            self.suggest_frames = 0;
             return;
         }
         let Some(main) = ctx.input(|i| i.viewport().inner_rect) else { return };
@@ -367,8 +368,11 @@ impl Browser {
                 .frame(egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, p.hover)).corner_radius(settings::radius() + 4).inner_margin(egui::Margin::symmetric(0, 6)))
                 .show(ui, |ui| self.suggestions_list(ui));
             self.suggest_hover = ui.input(|i| i.pointer.hover_pos().is_some());
-            // The first frames lay out before the window has its size.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            // The first frames lay out before the window has its size; after that it redraws only on input.
+            if self.suggest_frames < 10 {
+                self.suggest_frames += 1;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+            }
         });
     }
 
@@ -728,13 +732,18 @@ impl Browser {
             Some(Ok(_)) => self.load_unpacked_extension(),
             None => {}
         }
+        let mut ublock_toggled = None;
         if let Some((index, on)) = toggled {
             if let Some(row) = self.extension_rows.borrow_mut().get_mut(index) {
                 let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
                 if unsafe { row.extension.Enable(on, &handler) }.is_ok() {
                     row.enabled = on;
+                    ublock_toggled = row.name.contains("uBlock Origin Lite").then_some(on);
                 }
             }
+        }
+        if let Some(on) = ublock_toggled {
+            self.set_ublock_on(on && self.settings.ad_blocker);
         }
         if let Some(index) = removed {
             let extension = self.extension_rows.borrow().get(index).map(|row| row.extension.clone());
