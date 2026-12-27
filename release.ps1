@@ -1,10 +1,13 @@
 # Builds, signs and publishes a Ferrite update. Raise the version in Cargo.toml first.
 # The signing key stays in %USERPROFILE%\.ferrite and must never be added to this repository.
-param([string]$Notes = 'Ferrite update')
+param(
+    [Parameter(Mandatory)][ValidateSet('Performance', 'Quality', 'Functionality', 'Security', 'Stability', 'Personalization')][string]$Lineup,
+    [string]$Notes = 'Ferrite update'
+)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$repo = 'Partvision/ferrite-releases'
+$repo = 'Partvision/Ferrite'
 $key = Join-Path $env:USERPROFILE '.ferrite\update-signing-key.pem'
 $openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
 $gh = if (Get-Command gh -ErrorAction SilentlyContinue) { 'gh' } else { Join-Path $env:LOCALAPPDATA 'Temp\ferrite_gh\gh\bin\gh.exe' }
@@ -38,5 +41,5 @@ if ($LASTEXITCODE -or -not $packages) { throw 'could not list the open source pa
 $notices = @('Ferrite includes these open source packages:', '') + $packages
 [IO.File]::WriteAllLines((Join-Path (Resolve-Path dist) 'THIRD-PARTY-NOTICES.txt'), $notices)
 
-& $gh release create "v$version" dist\Ferrite-Setup.exe dist\latest.txt dist\latest.txt.sig dist\THIRD-PARTY-NOTICES.txt --repo $repo --title "Ferrite $version" --notes $Notes --latest
+& $gh release create "v$version" dist\Ferrite-Setup.exe dist\latest.txt dist\latest.txt.sig dist\THIRD-PARTY-NOTICES.txt --repo $repo --title "Ferrite $version ($Lineup Lineup)" --notes $Notes --latest
 if ($LASTEXITCODE) { throw 'publishing failed' }
