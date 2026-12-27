@@ -94,6 +94,7 @@ I'm not one to gatekeep AI-assisted development.
 This project is built almost entirely with the help of Claude Code, and I'm completely transparent about that. 
 
 Whether AI-assisted is good or bad for development is entirely your own decision.
+
 ---
 
 <p align="center">
